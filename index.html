@@ -2169,10 +2169,10 @@ function KarteDetail({ visit: v, customer: c, menus: allMenus, products: allProd
     if (photoBusy) { if (notify) notify("前の写真を処理中です", "error"); return; }
 
     var current = cat === "before" ? beforeImgs : cat === "after" ? afterImgs : otherImgs;
-    var room = 3 - current.length;
-    if (room <= 0) { if (notify) notify("このタブは3枚までです。削除してから追加してください", "error"); return; }
+    var room = 5 - current.length;
+    if (room <= 0) { if (notify) notify("このタブは5枚までです。削除してから追加してください", "error"); return; }
     var targets = files.slice(0, room);
-    if (files.length > room) { if (notify) notify("3枚までのため" + room + "枚だけ追加します"); }
+    if (files.length > room) { if (notify) notify("5枚までのため" + room + "枚だけ追加します"); }
 
     setPhotoBusy(true);
     photosDirty.current = true;
@@ -2293,7 +2293,7 @@ function KarteDetail({ visit: v, customer: c, menus: allMenus, products: allProd
         ) : (
           <div style={{ height:100, background:"#f0f0f0", display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", gap:4 }}>
             <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#aaa" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ opacity:0.4 }}><rect x="3" y="8" width="18" height="13" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/><circle cx="12" cy="14" r="3"/></svg>
-            <span style={{ fontSize:12, color:C.sub }}>{curTab.label}写真（最大3枚）</span>
+            <span style={{ fontSize:12, color:C.sub }}>{curTab.label}写真（最大5枚）</span>
           </div>
         )}
         <div style={{ display:"flex", overflowX:"auto" }}>
@@ -2319,7 +2319,7 @@ function KarteDetail({ visit: v, customer: c, menus: allMenus, products: allProd
               <span style={{ fontSize:10, color:C.sub }}>処理中…</span>
             </div>
           )}
-          {photosReady && !photoBusy && curTab.imgs.length < 3 && (
+          {photosReady && !photoBusy && curTab.imgs.length < 5 && (
             <div onClick={() => curTab.ref.current.click()} style={{ width:72, height:72, flexShrink:0, background:curTab.color, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", cursor:"pointer", gap:2 }}>
               <span style={{ fontSize:22, color:"#fff", fontWeight:300 }}>+</span>
               <span style={{ fontSize:9, color:"#fff" }}>{curTab.label}</span>
@@ -3008,7 +3008,7 @@ function AnalyticsTab({ visits, customers, menus, products, appointments, purcha
       return `${t.getFullYear()}/${String(t.getMonth()+1).padStart(2,"0")}/${String(t.getDate()).padStart(2,"0")}`;
     }
     if (period === "month") {
-      const t = new Date(now); t.setMonth(t.getMonth() + monthOffset);
+      const t = new Date(now); t.setDate(1); t.setMonth(t.getMonth() + monthOffset);
       return `${t.getFullYear()}年${t.getMonth()+1}月`;
     }
     return null;
@@ -3108,7 +3108,7 @@ function AnalyticsTab({ visits, customers, menus, products, appointments, purcha
     }
     if (period === "month") {
       // 日別（1〜月末）
-      const target = new Date(now); target.setMonth(target.getMonth() + monthOffset);
+      const target = new Date(now); target.setDate(1); target.setMonth(target.getMonth() + monthOffset);
       const y = target.getFullYear(); const m = target.getMonth();
       const days = new Date(y, m+1, 0).getDate();
       return Array.from({length: days}, (_, i) => {
@@ -5698,7 +5698,7 @@ const DAY_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
 const HOUR_START = 6;
 const HOUR_END = 23;
 const CELL_H = 60;
-const APP_VERSION = "v2026.11.27-a"; // アプリのバージョン（起動画面とホーム最下部に表示）
+const APP_VERSION = "v2026.11.29-a"; // アプリのバージョン（起動画面とホーム最下部に表示）
 
 // Get business open/close hours for a date
 function getBizForDate(date, bizHours, closedDaysOfWeek, personalHolidays) {
@@ -5820,7 +5820,7 @@ function AppointmentsTab({ appointments, setAppointments, customers, setCustomer
     const d = new Date(); d.setDate(d.getDate() + dayOffset);
     return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
   })();
-  const monthDate = (() => { const d = new Date(); d.setMonth(d.getMonth() + monthOffset); return d; })();
+  const monthDate = (() => { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() + monthOffset); return d; })();
   const monthStr = `${monthDate.getFullYear()}-${String(monthDate.getMonth()+1).padStart(2,"0")}`;
   const monthAppts = appointments.filter(a => a.date.startsWith(monthStr));
 
@@ -6235,7 +6235,7 @@ function AppointmentsTab({ appointments, setAppointments, customers, setCustomer
             else if (viewMode==="week") setWeekOffset(w=>w-1);
             else setMonthOffset(o=>o-1);
           }} style={{ background:"rgba(42,34,24,0.1)", border:"none", color:"#2a2218", borderRadius:8, padding:"5px 10px", fontWeight:700, cursor:"pointer", fontSize:12 }}>
-            {viewMode==="day" ? "＜昨日" : viewMode==="week" ? "＜先週" : (() => { const d=new Date(); d.setMonth(d.getMonth()+monthOffset-1); return `＜${d.getMonth()+1}月`; })()}
+            {viewMode==="day" ? "＜昨日" : viewMode==="week" ? "＜先週" : (() => { const d=new Date(); d.setDate(1); d.setMonth(d.getMonth()+monthOffset-1); return `＜${d.getMonth()+1}月`; })()}
           </button>
           <div style={{ color:"#2a2218", fontWeight:700, fontSize:13, textAlign:"center" }}>
             {viewMode==="day" && (() => { const dt=new Date(currentDay+"T00:00:00"); return `${dt.getFullYear()}年${String(dt.getMonth()+1).padStart(2,"0")}月${String(dt.getDate()).padStart(2,"0")}日（${DAY_LABELS[dt.getDay()]}）`; })()}
@@ -6247,7 +6247,7 @@ function AppointmentsTab({ appointments, setAppointments, customers, setCustomer
             else if (viewMode==="week") setWeekOffset(w=>w+1);
             else setMonthOffset(o=>o+1);
           }} style={{ background:"rgba(42,34,24,0.1)", border:"none", color:"#2a2218", borderRadius:8, padding:"5px 10px", fontWeight:700, cursor:"pointer", fontSize:12 }}>
-            {viewMode==="day" ? "明日＞" : viewMode==="week" ? "来週＞" : (() => { const d=new Date(); d.setMonth(d.getMonth()+monthOffset+1); return `${d.getMonth()+1}月＞`; })()}
+            {viewMode==="day" ? "明日＞" : viewMode==="week" ? "来週＞" : (() => { const d=new Date(); d.setDate(1); d.setMonth(d.getMonth()+monthOffset+1); return `${d.getMonth()+1}月＞`; })()}
           </button>
         </div>
 
