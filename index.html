@@ -3881,6 +3881,47 @@ function GoalSettingsTab({ setTab, notify, monthlyGoals, setMonthlyGoals, saveSe
   );
 }
 
+function mergeFindList(customers, q, excludeId) {
+    const s = (q || "").trim().toLowerCase();
+    if (!s) return [];
+    return customers
+      .filter(c => c.id !== excludeId && ((c.name||"").toLowerCase().includes(s) || (c.kana||"").toLowerCase().includes(s)))
+      .slice(0, 20);
+}
+
+function MergePicker({ label, color, q, setQ, selId, setSelId, excludeId, customers }) {
+    const voiceSearch = useVoiceInput(setQ);
+    return (
+    <div style={{ background:"#fff", borderRadius:14, padding:16, marginBottom:14, border:`2px solid ${color}` }}>
+      <div style={{ fontSize:13, fontWeight:800, color, marginBottom:8 }}>{label}</div>
+      {selId ? (
+        <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between" }}>
+          <div>
+            <div style={{ fontWeight:800, fontSize:16 }}>{(customers.find(c=>c.id===selId)||{}).name}</div>
+            <div style={{ fontSize:12, color:C.sub }}>{(customers.find(c=>c.id===selId)||{}).kana}</div>
+          </div>
+          <button onClick={() => { setSelId(null); setQ(""); }} style={{ fontSize:12, color:C.sub, border:`1px solid ${C.border}`, borderRadius:8, padding:"6px 12px", background:"#fff", cursor:"pointer" }}>選び直す</button>
+        </div>
+      ) : (
+        <div>
+          <div style={{ position:"relative" }}>
+            <input value={q} onChange={e => setQ(e.target.value)} placeholder="お名前・カナで検索"
+              style={{ width:"100%", boxSizing:"border-box", border:`1px solid ${C.border}`, borderRadius:10, padding:"11px 34px 11px 14px", fontSize:15, outline:"none" }} />
+            <VoiceMicButton voiceSearch={voiceSearch} />
+          </div>
+          {mergeFindList(customers, q, excludeId).map(c => (
+            <button key={c.id} onClick={() => setSelId(c.id)}
+              style={{ display:"block", width:"100%", textAlign:"left", padding:"10px 12px", marginTop:6, border:`1px solid ${C.border}`, borderRadius:10, background:"#fff", cursor:"pointer" }}>
+              <span style={{ fontWeight:700, fontSize:14 }}>{c.name}</span>
+              <span style={{ fontSize:12, color:C.sub, marginLeft:8 }}>{c.kana}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+    );
+}
+
 function MergeCustomersTab({ setTab, notify, customers, setCustomers, setVisits, setAppointments }) {
   const [step, setStep] = useState("pick");        // pick | preview
   const [keepId, setKeepId] = useState(null);      // 残すカルテ
@@ -3891,13 +3932,6 @@ function MergeCustomersTab({ setTab, notify, customers, setCustomers, setVisits,
   const [loadingPrev, setLoadingPrev] = useState(false);
   const [merging, setMerging] = useState(false);
 
-  const findList = (q, excludeId) => {
-    const s = (q || "").trim().toLowerCase();
-    if (!s) return [];
-    return customers
-      .filter(c => c.id !== excludeId && ((c.name||"").toLowerCase().includes(s) || (c.kana||"").toLowerCase().includes(s)))
-      .slice(0, 20);
-  };
   const keepC = customers.find(c => c.id === keepId) || null;
   const dupC = customers.find(c => c.id === dupId) || null;
 
@@ -3961,38 +3995,6 @@ function MergeCustomersTab({ setTab, notify, customers, setCustomers, setVisits,
     setTab("more");
   };
 
-  const Picker = ({ label, color, q, setQ, selId, setSelId, excludeId }) => {
-    const voiceSearch = useVoiceInput(setQ);
-    return (
-    <div style={{ background:"#fff", borderRadius:14, padding:16, marginBottom:14, border:`2px solid ${color}` }}>
-      <div style={{ fontSize:13, fontWeight:800, color, marginBottom:8 }}>{label}</div>
-      {selId ? (
-        <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between" }}>
-          <div>
-            <div style={{ fontWeight:800, fontSize:16 }}>{(customers.find(c=>c.id===selId)||{}).name}</div>
-            <div style={{ fontSize:12, color:C.sub }}>{(customers.find(c=>c.id===selId)||{}).kana}</div>
-          </div>
-          <button onClick={() => { setSelId(null); setQ(""); }} style={{ fontSize:12, color:C.sub, border:`1px solid ${C.border}`, borderRadius:8, padding:"6px 12px", background:"#fff", cursor:"pointer" }}>選び直す</button>
-        </div>
-      ) : (
-        <div>
-          <div style={{ position:"relative" }}>
-            <input value={q} onChange={e => setQ(e.target.value)} placeholder="お名前・カナで検索"
-              style={{ width:"100%", boxSizing:"border-box", border:`1px solid ${C.border}`, borderRadius:10, padding:"11px 34px 11px 14px", fontSize:15, outline:"none" }} />
-            <VoiceMicButton voiceSearch={voiceSearch} />
-          </div>
-          {findList(q, excludeId).map(c => (
-            <button key={c.id} onClick={() => setSelId(c.id)}
-              style={{ display:"block", width:"100%", textAlign:"left", padding:"10px 12px", marginTop:6, border:`1px solid ${C.border}`, borderRadius:10, background:"#fff", cursor:"pointer" }}>
-              <span style={{ fontWeight:700, fontSize:14 }}>{c.name}</span>
-              <span style={{ fontSize:12, color:C.sub, marginLeft:8 }}>{c.kana}</span>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-    );
-  };
 
   const Row = ({ label, k, d, result }) => (
     <div style={{ display:"flex", borderTop:`1px solid ${C.border}`, fontSize:12 }}>
@@ -4017,8 +4019,8 @@ function MergeCustomersTab({ setTab, notify, customers, setCustomers, setVisits,
               同じお客様のカルテが2つできてしまった場合に1つへまとめます。<br/>
               来店記録・予約・写真はすべて「残すカルテ」へ移動し、もう一方のカルテは削除されます。
             </div>
-            <Picker label="残すカルテ（メインのカルテ）" color="#06955f" q={qKeep} setQ={setQKeep} selId={keepId} setSelId={setKeepId} excludeId={dupId} />
-            <Picker label="統合されるカルテ（削除される側）" color="#c0392b" q={qDup} setQ={setQDup} selId={dupId} setSelId={setDupId} excludeId={keepId} />
+            <MergePicker label="残すカルテ（メインのカルテ）" color="#06955f" q={qKeep} setQ={setQKeep} selId={keepId} setSelId={setKeepId} excludeId={dupId} customers={customers} />
+            <MergePicker label="統合されるカルテ（削除される側）" color="#c0392b" q={qDup} setQ={setQDup} selId={dupId} setSelId={setDupId} excludeId={keepId} customers={customers} />
             <button onClick={openPreview} disabled={!keepId || !dupId || loadingPrev}
               style={{ width:"100%", padding:14, borderRadius:12, border:"none", background:(!keepId||!dupId)?C.sub:"#4a6b8a", color:"#fff", fontWeight:800, fontSize:15, cursor:"pointer", opacity: loadingPrev?0.6:1 }}>
               {loadingPrev ? "確認中..." : "統合内容を確認する"}
@@ -5698,7 +5700,7 @@ const DAY_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
 const HOUR_START = 6;
 const HOUR_END = 23;
 const CELL_H = 60;
-const APP_VERSION = "v2026.11.29-a"; // アプリのバージョン（起動画面とホーム最下部に表示）
+const APP_VERSION = "v2026.11.30-a"; // アプリのバージョン（起動画面とホーム最下部に表示）
 
 // Get business open/close hours for a date
 function getBizForDate(date, bizHours, closedDaysOfWeek, personalHolidays) {
