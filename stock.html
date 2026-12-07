@@ -176,7 +176,17 @@ const css = {
   label: { fontSize:12, color:C.sub, fontWeight:700, marginBottom:6 },
 };
 
-const STOCK_VERSION = "v2026.08.07-c"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
+const STOCK_VERSION = "v2026.12.07-a"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
+
+// ── 棚卸・発注リスト用ヘルパー (v2026.12.07-a) ──
+const stNorm = s => (s || "").normalize("NFKC");
+const stSupplier = p => {
+  const n = stNorm(p.name);
+  if (n.includes("BLカラー") || n.includes("クオルシア")) return "岡本商会";
+  if ((p.subCategory || "").trim() === "ミルボン") return "ミルボン";
+  return "フユヒロ";
+};
+const stSectionKey = p => (p.category || "未分類") + "｜" + ((p.subCategory || "").trim() || "未分類");
 
 function App() {
   const [authed, setAuthed] = useState(localStorage.getItem("stock_auth") === "1");
@@ -195,6 +205,18 @@ function App() {
   const [movements, setMovements] = useState([]);
   const [recordDate, setRecordDate] = useState(""); // 入出庫の記録日(空欄=今日)。過去日付での入庫記録に使う
   const [movLoading, setMovLoading] = useState(false);
+  // ── 棚卸・発注リスト (v2026.12.07-a) ──
+  const [stMode, setStMode] = useState("take"); // take | order
+  const [stLatest, setStLatest] = useState({}); // {productId: {u, o, s, at}} 最新の棚卸結果
+  const [stLog, setStLog] = useState([]); // 棚卸ログ(settings保存)
+  const [stLoaded, setStLoaded] = useState(false);
+  const [stOpen, setStOpen] = useState(""); // 開いているセクションキー
+  const [stEdits, setStEdits] = useState({}); // {productId: {u, o, stockAtEdit}} 入力中(下書き)
+  const [stConfirm, setStConfirm] = useState(null); // 確認表示中のセクションキー
+  const [stBusy, setStBusy] = useState(false);
+  const [stRowState, setStRowState] = useState({}); // {productId: {stage, base}} 失敗時の再実行用
+  const [stResult, setStResult] = useState("");
+
 
   const emptyForm = { name:"", code:"", category:"", subCategory:"", price:"", cost:"", stock:"", minStock:"3", isPublic:false };
   const [modal, setModal] = useState(null); // { mode:"add"|"edit", id? }
@@ -300,6 +322,158 @@ function App() {
     finally { setLoading(false); }
   };
   useEffect(() => { if (authed) { setLoading(true); reload(); } }, [authed]);
+  // ── 棚卸・発注リストのロジック (v2026.12.07-a) ──
+  // 在庫数(stock)は「未開封」の数。開封した時点で出庫として減らす運用が前提。
+  // 使いかけ(o)は products.stock には入れず、settings の stocktakeLatest にだけ持つ。
+  const stBtn = { width:30, height:30, borderRadius:8, border:"1px solid "+C.border, background:"#fff", fontSize:16, fontWeight:700, color:C.text, cursor:"pointer" };
+  const stFetchSetting = async (key) => {
+    try {
+      const res = await fetch(SUPABASE_URL + "/rest/v1/settings?select=value&key=eq." + encodeURIComponent(key), { headers: HDRS });
+      const rows = await res.json();
+      if (rows && rows[0] && rows[0].value) { try { return JSON.parse(rows[0].value); } catch (e) { return null; } }
+    } catch (e) {}
+    return null;
+  };
+  const stSaveSetting = async (key, obj) => {
+    const cur = await fetch(SUPABASE_URL + "/rest/v1/settings?select=id&key=eq." + encodeURIComponent(key), { headers: HDRS }).then(r => r.json()).catch(() => []);
+    if (cur && cur.length) await fetch(SUPABASE_URL + "/rest/v1/settings?key=eq." + encodeURIComponent(key), { method:"PATCH", headers:HDRS, body: JSON.stringify({ value: JSON.stringify(obj) }) });
+    else await fetch(SUPABASE_URL + "/rest/v1/settings", { method:"POST", headers:HDRS, body: JSON.stringify({ key, value: JSON.stringify(obj) }) });
+  };
+  useEffect(() => {
+    if (!authed || view !== "stocktake" || stLoaded) return;
+    (async () => {
+      const lat = await stFetchSetting("stocktakeLatest");
+      const log = await stFetchSetting("stocktakeLog");
+      if (lat && typeof lat === "object") setStLatest(lat);
+      if (Array.isArray(log)) setStLog(log);
+      try {
+        const raw = localStorage.getItem("stocktakeDraftV1");
+        if (raw) {
+          const d = JSON.parse(raw);
+          if (d && d.savedAt && Date.now() - d.savedAt < 7 * 24 * 3600 * 1000 && d.items) setStEdits(d.items);
+        }
+      } catch (e) {}
+      setStLoaded(true);
+    })();
+  }, [authed, view, stLoaded]);
+  useEffect(() => {
+    if (!stLoaded) return;
+    try {
+      if (Object.keys(stEdits).length) localStorage.setItem("stocktakeDraftV1", JSON.stringify({ savedAt: Date.now(), items: stEdits }));
+      else localStorage.removeItem("stocktakeDraftV1");
+    } catch (e) {}
+  }, [stEdits, stLoaded]);
+  useEffect(() => {
+    if (view !== "stocktake" || !Object.keys(stEdits).length) return;
+    const h = e => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", h);
+    return () => window.removeEventListener("beforeunload", h);
+  }, [view, stEdits]);
+  const stSetEdit = (p, patch) => setStEdits(prev => {
+    const base = prev[p.id] || { u: Math.max(0, p.stock || 0), o: (stLatest[p.id] ? (stLatest[p.id].o || 0) : 0), stockAtEdit: p.stock || 0 };
+    return { ...prev, [p.id]: { ...base, ...patch } };
+  });
+  const stSections = useMemo(() => {
+    const map = {};
+    products.filter(p => !p.placeholder).forEach(p => {
+      const k = stSectionKey(p);
+      (map[k] = map[k] || []).push(p);
+    });
+    return Object.entries(map).sort((a, b) => a[0].localeCompare(b[0], "ja"));
+  }, [products]);
+  const stOrderList = useMemo(() => {
+    const list = [];
+    products.filter(p => !p.placeholder).forEach(p => {
+      const lat = stLatest[p.id];
+      let u = p.stock || 0, o = 0, est = false;
+      if (lat) {
+        const base = (lat.s !== undefined && lat.s !== null) ? lat.s : lat.u;
+        const diff = (p.stock || 0) - base;
+        u = Math.max(0, (lat.u || 0) + diff);
+        o = lat.o || 0;
+        est = diff !== 0;
+      }
+      const min = p.minStock || 0;
+      if ((p.stock || 0) <= min || u <= min) {
+        const qty = Math.max(1, min * 2 - u - o);
+        list.push({ p, u, o, est, qty, supplier: stSupplier(p) });
+      }
+    });
+    return list.sort((a, b) => a.supplier.localeCompare(b.supplier, "ja") || a.p.name.localeCompare(b.p.name, "ja"));
+  }, [products, stLatest]);
+  const stCopyOrders = async () => {
+    const groups = {};
+    stOrderList.forEach(x => { (groups[x.supplier] = groups[x.supplier] || []).push(x); });
+    const text = ["岡本商会", "ミルボン", "フユヒロ"].filter(s => groups[s]).map(s => "【" + s + "】\n" + groups[s].map(x => x.p.name + " ×" + x.qty).join("\n")).join("\n\n");
+    try { await navigator.clipboard.writeText(text); notify("発注リストをコピーしました ✓"); }
+    catch (e) {
+      const ta = document.createElement("textarea");
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); notify("発注リストをコピーしました ✓"); } catch (e2) { notify("コピーに失敗しました", "error"); }
+      document.body.removeChild(ta);
+    }
+  };
+  const stExecute = async (key, tItems) => {
+    setStBusy(true); setStResult("");
+    const done = [], failed = [];
+    const movementIds = [];
+    let diffCost = 0, valuation = 0;
+    const latestPatch = {};
+    for (const it of tItems) {
+      const p = it.p;
+      try {
+        const rows = await fetch(SUPABASE_URL + "/rest/v1/products?select=stock&id=eq." + p.id, { headers: HDRS }).then(r => r.json());
+        const fresh = rows && rows[0] ? (rows[0].stock || 0) : (p.stock || 0);
+        const saved = stRowState[p.id]; // {stage:"patched", base} 再実行時はPATCH済みで在庫が it.u になっている
+        let base;
+        if (saved && saved.stage === "patched" && fresh === it.u) {
+          base = saved.base; // PATCHは済んでいるので、差分の基準は初回の帳簿のまま
+        } else {
+          base = fresh;
+          if (it.u !== fresh) {
+            const res = await fetch(SUPABASE_URL + "/rest/v1/products?id=eq." + p.id + "&stock=eq." + fresh, { method: "PATCH", headers: { ...HDRS, Prefer: "return=representation" }, body: JSON.stringify({ stock: it.u }) });
+            const out = await res.json().catch(() => []);
+            if (!res.ok || !Array.isArray(out) || out.length === 0) throw new Error("patch");
+            setStRowState(prev => ({ ...prev, [p.id]: { stage: "patched", base: fresh } }));
+          }
+        }
+        const eff = it.u + it.o * 0.5;
+        valuation += eff * (p.cost || 0);
+        if (base > eff) diffCost += (base - eff) * (p.cost || 0);
+        if (it.u !== base) {
+          const res = await fetch(SUPABASE_URL + "/rest/v1/stock_movements", { method: "POST", headers: { ...HDRS, Prefer: "return=representation" }, body: JSON.stringify({ product_id: p.id, product_name: p.name, category: p.category || "", sub_category: p.subCategory || "", delta: it.u - base }) });
+          const out = await res.json().catch(() => []);
+          if (!res.ok) throw new Error("post");
+          if (Array.isArray(out) && out[0] && out[0].id) movementIds.push(out[0].id);
+        }
+        latestPatch[p.id] = { u: it.u, o: it.o, s: it.u, at: new Date().toISOString() };
+        done.push(p.id);
+      } catch (e) { failed.push(p.name); }
+    }
+    if (done.length) {
+      try {
+        const lat = (await stFetchSetting("stocktakeLatest")) || {};
+        const merged = { ...lat, ...latestPatch };
+        await stSaveSetting("stocktakeLatest", merged);
+        setStLatest(merged);
+        const log = (await stFetchSetting("stocktakeLog")) || [];
+        const now = new Date();
+        const round = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0");
+        const entry = { at: now.toISOString(), round, section: key, changed: done.length, diffCost: Math.round(diffCost), valuation: Math.round(valuation), movementIds };
+        const nextLog = [...(Array.isArray(log) ? log : []), entry].slice(-200);
+        await stSaveSetting("stocktakeLog", nextLog);
+        setStLog(nextLog);
+      } catch (e) { /* settings保存の失敗は在庫反映自体には影響しない */ }
+      setStEdits(prev => { const n = { ...prev }; done.forEach(id => delete n[id]); return n; });
+      setStRowState(prev => { const n = { ...prev }; done.forEach(id => delete n[id]); return n; });
+    }
+    setStBusy(false);
+    setStConfirm(null);
+    setStResult("確定しました：" + done.length + "件" + (failed.length ? "／失敗：" + failed.length + "件（" + failed.join("、") + "）。失敗した行だけ、もう一度「確定」を押せば再実行できます" : ""));
+    if (done.length) notify("棚卸を確定しました ✓");
+    reload();
+  };
+
 
   useEffect(() => {
     if (!authed || view !== "history" || movements.length > 0 || movLoading) return;
@@ -762,7 +936,7 @@ function App() {
           </div>
         </div>
         <div style={{ display:"flex", gap:6 }}>
-          {[["gyomu","業務"],["hanbai","店販"],["history","入出庫履歴"],["alert","アラート"]].map(([k,l]) => (
+          {[["gyomu","業務"],["hanbai","店販"],["history","入出庫履歴"],["alert","アラート"],["stocktake","棚卸"]].map(([k,l]) => (
             <button key={k} onClick={() => setView(k)}
               style={{ flex:1, padding:"9px 0", borderRadius:20, border:"1.5px solid "+(view===k?C.accent:C.border), background:view===k?C.accent:"#fff", color:view===k?"#fff":C.text, fontWeight:700, fontSize:12, cursor:"pointer", position:"relative" }}>
               {l}
@@ -772,7 +946,7 @@ function App() {
             </button>
           ))}
         </div>
-        {view !== "history" && view !== "alert" && (
+        {view !== "history" && view !== "alert" && view !== "stocktake" && (
           <div style={{ position:"relative", marginTop:10 }}>
             <input value={searchText} onChange={e => setSearchText(e.target.value)} placeholder="商品名・商品コードで検索"
               style={{ width:"100%", boxSizing:"border-box", padding:"10px 68px 10px 14px", borderRadius:12, border:"1px solid "+C.border, fontSize:14, background:"#fff", outline:"none" }} />
@@ -789,7 +963,7 @@ function App() {
           </div>
         )}
         <div style={{ display:"flex", justifyContent:"flex-end", gap:14, marginTop:8 }}>
-          {view !== "history" && view !== "alert" && (
+          {view !== "history" && view !== "alert" && view !== "stocktake" && (
             <div style={{ display:"flex", alignItems:"center", gap:6, marginRight:"auto" }}>
               <span style={{ fontSize:12, color:C.sub, fontWeight:700 }}>記録日</span>
               <input type="date" value={recordDate} onChange={e => setRecordDate(e.target.value)}
@@ -808,7 +982,7 @@ function App() {
               {(() => { const total = Object.values(grouped).flatMap(subs => Object.values(subs).flat()).filter(p => !p.placeholder).length; return selectedIds.size >= total && total > 0 ? "全解除" : "全選択"; })()}
             </button>
           )}
-          {view !== "alert" && (
+          {view !== "alert" && view !== "stocktake" && (
           <button onClick={() => selectMode ? exitSelectMode() : setSelectMode(true)}
             style={{ background:"none", border:"none", color:selectMode?C.red:C.accent, fontSize:13, fontWeight:700, cursor:"pointer", padding:"4px 2px" }}>
             {selectMode ? "選択をやめる" : "商品を選択して一括編集"}
@@ -983,11 +1157,130 @@ function App() {
           </React.Fragment>
         )}
 
-        {!loading && !loadError && view !== "history" && view !== "alert" && Object.keys(grouped).length === 0 && (
+                {view === "stocktake" && (
+          <div>
+            <div style={{ display:"flex", gap:6, marginBottom:12 }}>
+              {[["take","棚卸"],["order","発注リスト"]].map(([k,l]) => (
+                <button key={k} onClick={() => setStMode(k)}
+                  style={{ flex:1, padding:"8px 0", borderRadius:10, border:"1.5px solid "+(stMode===k?C.accent:C.border), background:stMode===k?C.accent:"#fff", color:stMode===k?"#fff":C.text, fontWeight:700, fontSize:13, cursor:"pointer" }}>{l}{k==="order" && stOrderList.length>0 ? "（"+stOrderList.length+"件）" : ""}</button>
+              ))}
+            </div>
+            {stResult && <div style={{ ...css.card, fontSize:13, lineHeight:1.7 }}>{stResult}</div>}
+            {stMode === "take" && (
+              <div>
+                <div style={{ fontSize:12, color:C.sub, lineHeight:1.7, marginBottom:10 }}>
+                  在庫数は「未開封」の数です（開封した時点で減らす運用）。未開封と使いかけを分けて数えてください。使いかけは金額計算で0.5本として数えます。入力は自動で下書き保存されるので、途中まで数えて後から続きもできます。
+                </div>
+                {!stLoaded && <div style={{ textAlign:"center", color:C.sub, fontSize:13, padding:"20px 0" }}>前回の棚卸データを読み込み中...</div>}
+                {stSections.map(([key, items]) => {
+                  const tItems = items.filter(p => stEdits[p.id]).map(p => ({ p, u: stEdits[p.id].u, o: stEdits[p.id].o }));
+                  const open = stOpen === key;
+                  const diffRows = tItems.filter(x => x.u !== (x.p.stock || 0));
+                  const bigRows = tItems.filter(x => { const d = Math.abs(x.u - (x.p.stock || 0)); return d >= 3 || ((x.p.stock || 0) > 0 && d > 0 && d >= (x.p.stock || 0) * 0.5); });
+                  const noCost = tItems.filter(x => !x.p.cost).length;
+                  const secDiffCost = Math.round(tItems.reduce((s, x) => { const eff = x.u + x.o * 0.5; const b = x.p.stock || 0; return s + (b > eff ? (b - eff) * (x.p.cost || 0) : 0); }, 0));
+                  const secVal = Math.round(tItems.reduce((s, x) => s + (x.u + x.o * 0.5) * (x.p.cost || 0), 0));
+                  return (
+                    <div key={key} style={{ ...css.card, padding:12 }}>
+                      <div onClick={() => setStOpen(open ? "" : key)} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", cursor:"pointer" }}>
+                        <div style={{ fontWeight:800, fontSize:14 }}>{key}</div>
+                        <div style={{ fontSize:12, color:C.sub, flexShrink:0 }}>{tItems.length}/{items.length}件 確認済 {open ? "▲" : "▼"}</div>
+                      </div>
+                      {open && (
+                        <div style={{ marginTop:8 }}>
+                          {items.map(p => {
+                            const ed = stEdits[p.id];
+                            const cur = ed || { u: Math.max(0, p.stock || 0), o: (stLatest[p.id] ? (stLatest[p.id].o || 0) : 0) };
+                            const lat = stLatest[p.id];
+                            const diff = cur.u - (p.stock || 0);
+                            const stale = ed && ed.stockAtEdit !== (p.stock || 0);
+                            return (
+                              <div key={p.id} style={{ padding:"8px 0", borderBottom:"1px dashed "+C.border, opacity: ed ? 1 : 0.72 }}>
+                                <div style={{ display:"flex", justifyContent:"space-between", gap:8 }}>
+                                  <div style={{ fontWeight:700, fontSize:13.5, minWidth:0 }}>{p.name}</div>
+                                  <div style={{ fontSize:12, fontWeight:800, flexShrink:0, color: diff < 0 ? C.red : diff > 0 ? "#2471a3" : C.sub }}>{diff === 0 ? "±0" : (diff > 0 ? "+" : "") + diff}</div>
+                                </div>
+                                <div style={{ fontSize:11, color:C.sub, marginTop:1, lineHeight:1.6 }}>
+                                  帳簿（未開封）{p.stock || 0}本・原価{yen(p.cost)}・最小{p.minStock}本
+                                  {lat ? <span>・前回 未開封{lat.u}／使いかけ{lat.o}（{String(lat.at || "").slice(0, 10)}）</span> : null}
+                                  {stale ? <span style={{ color:C.orange, fontWeight:700 }}>・帳簿が変わっています（要再確認）</span> : null}
+                                </div>
+                                <div style={{ display:"flex", alignItems:"center", gap:5, marginTop:6, flexWrap:"wrap" }}>
+                                  <span style={{ fontSize:12 }}>未開封</span>
+                                  <button onClick={() => stSetEdit(p, { u: Math.max(0, cur.u - 1) })} style={stBtn}>−</button>
+                                  <b style={{ minWidth:22, textAlign:"center" }}>{cur.u}</b>
+                                  <button onClick={() => stSetEdit(p, { u: cur.u + 1 })} style={stBtn}>＋</button>
+                                  <span style={{ fontSize:12, marginLeft:8 }}>使いかけ</span>
+                                  <button onClick={() => stSetEdit(p, { o: Math.max(0, cur.o - 1) })} style={stBtn}>−</button>
+                                  <b style={{ minWidth:22, textAlign:"center" }}>{cur.o}</b>
+                                  <button onClick={() => stSetEdit(p, { o: cur.o + 1 })} style={stBtn}>＋</button>
+                                  <button onClick={() => stSetEdit(p, { u: Math.max(0, p.stock || 0), o: 0 })} style={{ marginLeft:"auto", padding:"5px 9px", borderRadius:8, border:"1px solid "+C.border, background:C.bg, fontSize:11.5, fontWeight:700, cursor:"pointer", color:C.text }}>同数にする</button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                          <div style={{ marginTop:12 }}>
+                            {stConfirm === key ? (
+                              <div style={{ background:"#fdf6ec", border:"1px solid "+C.orange, borderRadius:10, padding:11, fontSize:12.5, lineHeight:1.8 }}>
+                                <div>確定する件数：{tItems.length}件（うち在庫数が変わるもの {diffRows.length}件）／未確認：{items.length - tItems.length}件</div>
+                                <div>差異の原価（記録もれ等の消費）：{yen(secDiffCost)}／棚卸の評価額：{yen(secVal)}</div>
+                                {bigRows.length > 0 && <div style={{ color:C.red, fontWeight:700 }}>差が大きい行：{bigRows.map(x => x.p.name + "（" + (x.p.stock || 0) + "→" + x.u + "）").join("、")}</div>}
+                                {noCost > 0 && <div style={{ color:C.sub }}>原価が未設定のものが{noCost}件あります（金額には入りません）</div>}
+                                <div style={{ display:"flex", gap:8, marginTop:9 }}>
+                                  <button disabled={stBusy} onClick={() => stExecute(key, tItems)} style={{ flex:1, padding:"10px 0", borderRadius:9, border:"none", background:stBusy?C.sub:C.accent, color:"#fff", fontWeight:800, fontSize:13.5, cursor:"pointer" }}>{stBusy ? "保存中..." : "この内容で確定する"}</button>
+                                  <button disabled={stBusy} onClick={() => setStConfirm(null)} style={{ padding:"10px 14px", borderRadius:9, border:"1px solid "+C.border, background:"#fff", fontWeight:700, fontSize:13.5, cursor:"pointer", color:C.text }}>やめる</button>
+                                </div>
+                              </div>
+                            ) : (
+                              <button disabled={!tItems.length || stBusy} onClick={() => setStConfirm(key)} style={{ width:"100%", padding:"11px 0", borderRadius:10, border:"none", background:tItems.length?C.accent:C.border, color:"#fff", fontWeight:800, fontSize:14, cursor:"pointer" }}>このセクションを確定（{tItems.length}件）</button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {stLog.length > 0 && (
+                  <div style={{ fontSize:11.5, color:C.sub, lineHeight:1.7, marginTop:4 }}>
+                    直近の確定：{String(stLog[stLog.length - 1].at || "").slice(0, 10)} {stLog[stLog.length - 1].section}（{stLog[stLog.length - 1].changed}件・評価額{yen(stLog[stLog.length - 1].valuation)}）
+                  </div>
+                )}
+              </div>
+            )}
+            {stMode === "order" && (
+              <div>
+                <div style={{ fontSize:12, color:C.sub, lineHeight:1.7, marginBottom:10 }}>
+                  未開封が最小在庫以下になったものを発注先ごとにまとめています。棚卸の後に増減があった行は、現在の在庫から未開封数を推定しています（「推定」表示）。基準は未開封です。
+                </div>
+                {stOrderList.length === 0 && <div style={{ textAlign:"center", color:C.sub, fontSize:13, padding:"24px 0" }}>いま発注が必要なものはありません</div>}
+                {["岡本商会", "ミルボン", "フユヒロ"].map(sup => {
+                  const xs = stOrderList.filter(x => x.supplier === sup);
+                  if (!xs.length) return null;
+                  return (
+                    <div key={sup} style={{ ...css.card, padding:12 }}>
+                      <div style={{ fontWeight:800, fontSize:14, marginBottom:4 }}>{sup}</div>
+                      {xs.map(x => (
+                        <div key={x.p.id} style={{ display:"flex", justifyContent:"space-between", gap:8, padding:"5px 0", borderBottom:"1px dashed "+C.border, fontSize:13 }}>
+                          <div style={{ minWidth:0 }}>{x.p.name}
+                            <div style={{ fontSize:11, color:C.sub }}>帳簿{x.p.stock || 0}・未開封{x.u}{x.est ? "（推定）" : ""}・使いかけ{x.o}・最小{x.p.minStock}</div>
+                          </div>
+                          <div style={{ fontWeight:800, flexShrink:0 }}>×{x.qty}</div>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })}
+                {stOrderList.length > 0 && <button onClick={stCopyOrders} style={{ width:"100%", padding:"11px 0", borderRadius:10, border:"none", background:C.accent, color:"#fff", fontWeight:800, fontSize:14, cursor:"pointer" }}>発注リストをコピー</button>}
+              </div>
+            )}
+          </div>
+        )}
+
+        {!loading && !loadError && view !== "history" && view !== "alert" && view !== "stocktake" && Object.keys(grouped).length === 0 && (
           <div style={{ textAlign:"center", color:C.sub, fontSize:13, padding:"30px 0" }}>商品がありません。「＋商品を追加」から登録してください</div>
         )}
 
-        {!loading && !loadError && view !== "history" && view !== "alert" && Object.entries(grouped).map(([cat, subs]) => {
+        {!loading && !loadError && view !== "history" && view !== "alert" && view !== "stocktake" && Object.entries(grouped).map(([cat, subs]) => {
           const catOpen = openCats[cat] === true || searchText.trim() !== "";
           const catTotal = Object.values(subs).flat().filter(p=>!p.placeholder).length;
           return (
