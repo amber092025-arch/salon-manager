@@ -3931,6 +3931,14 @@ function MergeCustomersTab({ setTab, notify, customers, setCustomers, setVisits,
   const [detail, setDetail] = useState(null);      // プレビュー用にDBから取り直した2人分の最新データ+件数
   const [loadingPrev, setLoadingPrev] = useState(false);
   const [merging, setMerging] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [confirmReady, setConfirmReady] = useState(false);
+  const mergingRef = useRef(false);
+  useEffect(() => {
+    if (!confirming) { setConfirmReady(false); return; }
+    const t = setTimeout(() => setConfirmReady(true), 500);
+    return () => clearTimeout(t);
+  }, [confirming]);
 
   const keepC = customers.find(c => c.id === keepId) || null;
   const dupC = customers.find(c => c.id === dupId) || null;
@@ -3938,6 +3946,7 @@ function MergeCustomersTab({ setTab, notify, customers, setCustomers, setVisits,
   // プレビュー: 2人分の最新データ(LINE連携含む)と来店・予約件数をDBから取り直す
   const openPreview = async () => {
     setLoadingPrev(true);
+    setConfirming(false);
     const get1 = async (id) => {
       const c = await sbRetry(() => sb.from("customers").select("id,name,kana,phone,birthday,notes,line_user_id").eq("id", id));
       const v = await sbRetry(() => sb.from("visits").select("id").eq("customer_id", id));
@@ -3953,17 +3962,19 @@ function MergeCustomersTab({ setTab, notify, customers, setCustomers, setVisits,
   };
 
   // 統合実行: visits移動 → appointments移動 → 残す側の空欄を補完 → 重複カルテを削除(最後)
+  const endMerge = () => { mergingRef.current = false; setMerging(false); };
   const doMerge = async () => {
-    if (merging || !detail) return;
+    if (mergingRef.current || !detail) return;
     const { keep, dup } = detail;
-    if (!window.confirm(`「${keep.name}」様に「${dup.name}」様の来店記録${dup.visitCount}件・予約${dup.apptCount}件を移動し、「${dup.name}」様のカルテを削除します。\n\nこの操作は取り消せません。実行しますか？`)) return;
+    mergingRef.current = true;
     setMerging(true);
+    setConfirming(false);
     // ①来店記録の移動
     const r1 = await sb.from("visits").update({ customer_id: keep.id }).eq("customer_id", dup.id);
-    if (r1.error) { setMerging(false); return notify("統合に失敗しました(来店記録の移動)。カルテは削除されていません", "error"); }
+    if (r1.error) { endMerge(); return notify("統合に失敗しました(来店記録の移動)。カルテは削除されていません", "error"); }
     // ②予約の移動
     const r2 = await sb.from("appointments").update({ customer_id: keep.id }).eq("customer_id", dup.id);
-    if (r2.error) { setMerging(false); return notify("統合が途中で失敗しました(予約の移動)。もう一度実行すると続きから統合されます", "error"); }
+    if (r2.error) { endMerge(); return notify("統合が途中で失敗しました(予約の移動)。もう一度実行すると続きから統合されます", "error"); }
     // ③残す側の空欄を統合される側の情報で補完(既にある情報は上書きしない)
     const patch = {};
     if (!keep.kana && dup.kana) patch.kana = dup.kana;
@@ -3973,11 +3984,11 @@ function MergeCustomersTab({ setTab, notify, customers, setCustomers, setVisits,
     if (dup.notes) patch.notes = [keep.notes, dup.notes].filter(Boolean).join("\n---（統合されたカルテのメモ）---\n");
     if (Object.keys(patch).length > 0) {
       const r3 = await sb.from("customers").update(patch).eq("id", keep.id);
-      if (r3.error) { setMerging(false); return notify("統合が途中で失敗しました(情報の補完)。もう一度実行してください", "error"); }
+      if (r3.error) { endMerge(); return notify("統合が途中で失敗しました(情報の補完)。もう一度実行してください", "error"); }
     }
     // ④重複カルテの削除(①〜③が全て成功した場合のみ)
     const r4 = await sb.from("customers").delete().eq("id", dup.id);
-    if (r4.error) { setMerging(false); return notify("記録の移動は完了しましたが、古いカルテの削除に失敗しました。もう一度実行してください", "error"); }
+    if (r4.error) { endMerge(); return notify("記録の移動は完了しましたが、古いカルテの削除に失敗しました。もう一度実行してください", "error"); }
 
     // 画面側の状態も反映
     setVisits(p => p.map(v => v.customerId === dup.id ? { ...v, customerId: keep.id } : v));
@@ -3989,7 +4000,7 @@ function MergeCustomersTab({ setTab, notify, customers, setCustomers, setVisits,
       birthday: patch.birthday !== undefined ? patch.birthday : c.birthday,
       notes: patch.notes !== undefined ? patch.notes : c.notes,
     } : c));
-    setMerging(false);
+    endMerge();
     notify(`「${keep.name}」様にカルテを統合しました ✓`);
     setStep("pick"); setKeepId(null); setDupId(null); setQKeep(""); setQDup(""); setDetail(null);
     setTab("more");
@@ -4008,7 +4019,7 @@ function MergeCustomersTab({ setTab, notify, customers, setCustomers, setVisits,
   return (
     <div style={{ background: C.bg, minHeight: "100vh" }}>
       <div style={{ background: "#fff", padding: "12px 16px", display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: `1px solid ${C.border}` }}>
-        <button onClick={() => step === "preview" ? setStep("pick") : setTab("more")} style={{ background: "none", border: "none", color: "#7a6848", fontSize: 15, fontWeight: 700, cursor: "pointer" }}>← {step === "preview" ? "選び直す" : "メニュー"}</button>
+        <button onClick={() => { if (step === "preview") { setStep("pick"); setConfirming(false); } else setTab("more"); }} disabled={merging} style={{ background: "none", border: "none", color: "#7a6848", fontSize: 15, fontWeight: 700, cursor: "pointer" }}>← {step === "preview" ? "選び直す" : "メニュー"}</button>
         <div style={{ fontWeight: 800, fontSize: 16 }}>カルテ統合</div>
         <div style={{ width: 60 }} />
       </div>
@@ -4048,10 +4059,28 @@ function MergeCustomersTab({ setTab, notify, customers, setCustomers, setVisits,
             <div style={{ background:"#fdf0ee", border:"1px solid #c0392b", borderRadius:12, padding:"10px 14px", fontSize:12, color:"#c0392b", fontWeight:700, marginBottom:14 }}>
               「{detail.dup.name}」様のカルテは削除されます。この操作は取り消せません。
             </div>
-            <button onClick={doMerge} disabled={merging}
-              style={{ width:"100%", padding:14, borderRadius:12, border:"none", background: merging ? C.sub : "#c0392b", color:"#fff", fontWeight:800, fontSize:15, cursor:"pointer" }}>
-              {merging ? "統合中..." : "統合を実行する"}
+            {!confirming ? (
+            <button onClick={() => setConfirming(true)}
+              style={{ width:"100%", padding:14, borderRadius:12, border:"none", background:"#c0392b", color:"#fff", fontWeight:800, fontSize:15, cursor:"pointer" }}>
+              統合を実行する
             </button>
+            ) : (
+            <div>
+              <div style={{ background:"#fdf0ee", border:"1px solid #c0392b", borderRadius:12, padding:"12px 14px", fontSize:13, color:"#c0392b", fontWeight:700, marginBottom:10, lineHeight:1.7 }}>
+                「{detail.keep.name}」様に「{detail.dup.name}」様の来店記録{detail.dup.visitCount}件・予約{detail.dup.apptCount}件を移動し、「{detail.dup.name}」様のカルテを削除します。この操作は取り消せません。実行しますか？
+              </div>
+              <div style={{ display:"flex", gap:10 }}>
+                <button onClick={() => setConfirming(false)} disabled={merging}
+                  style={{ flex:1, padding:14, borderRadius:12, border:`1px solid ${C.border}`, background:"#fff", color:C.sub, fontWeight:800, fontSize:15, cursor:"pointer" }}>
+                  やめる
+                </button>
+                <button onClick={doMerge} disabled={merging || !confirmReady}
+                  style={{ flex:2, padding:14, borderRadius:12, border:"none", background: merging ? C.sub : "#c0392b", color:"#fff", fontWeight:800, fontSize:15, cursor:"pointer", opacity: !confirmReady && !merging ? 0.5 : 1 }}>
+                  {merging ? "統合中..." : "本当に統合する"}
+                </button>
+              </div>
+            </div>
+            )}
           </div>
         )}
       </div>
@@ -5700,7 +5729,7 @@ const DAY_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
 const HOUR_START = 6;
 const HOUR_END = 23;
 const CELL_H = 60;
-const APP_VERSION = "v2026.11.30-a"; // アプリのバージョン（起動画面とホーム最下部に表示）
+const APP_VERSION = "v2026.12.07-a"; // アプリのバージョン（起動画面とホーム最下部に表示）
 
 // Get business open/close hours for a date
 function getBizForDate(date, bizHours, closedDaysOfWeek, personalHolidays) {
