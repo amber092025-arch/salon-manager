@@ -5768,7 +5768,7 @@ const DAY_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
 const HOUR_START = 6;
 const HOUR_END = 23;
 const CELL_H = 60;
-const APP_VERSION = "v2026.12.07-c"; // アプリのバージョン（起動画面とホーム最下部に表示）
+const APP_VERSION = "v2026.12.07-d"; // アプリのバージョン（起動画面とホーム最下部に表示）
 
 // Get business open/close hours for a date
 function getBizForDate(date, bizHours, closedDaysOfWeek, personalHolidays) {
@@ -5812,6 +5812,7 @@ function AppointmentsTab({ appointments, setAppointments, customers, setCustomer
   const [showKarteAppt, setShowKarteAppt] = useState(null); // appt to show karte for
   const [showCheckoutAppt, setShowCheckoutAppt] = useState(null); // appt to checkout
   const [confirmForm, setConfirmForm] = useState(null); // 来店確定→空カルテ作成の情報入力フォーム(アプリ内に未登録の方のみ)
+  const confirmingRef = useRef(new Set()); // 「確定を確認」処理中の二重実行防止（予約id単位）
   // 8/7: 予約者の変更(例: 奥様のアカウントでHPB予約が入ったが、実際の来店はお子様/旦那様というケース)
   const [changeCustAppt, setChangeCustAppt] = useState(null); // 対象の予約(nullで閉じる)
   const [changeCustQuery, setChangeCustQuery] = useState(""); // カルテ検索キーワード
@@ -5990,15 +5991,24 @@ function AppointmentsTab({ appointments, setAppointments, customers, setCustomer
       customerType: (extra && extra.customerType) || "existing",
       hpbPoint: a.hpbPoint || 0, // HPB取り込み予約のポイント利用をカルテのHPBポイント欄へ自動転記
     };
-    if (typeof addVisit === "function") await addVisit(emptyVisit);
-    else setVisits(p => [...p, { ...emptyVisit, id: Date.now() + 1 }]);
+    if (typeof addVisit === "function") { const saved = await addVisit(emptyVisit); return saved || null; }
+    const localVisit = { ...emptyVisit, id: Date.now() + 1 };
+    setVisits(p => [...p, localVisit]);
+    return localVisit;
   };
   // 予約の色を「お客様ごとの淡い色」に戻す(HPB取り込み直後のオレンジ色は「確定を確認」した時点で解除する)
+  const HPB_COLOR = "#f25c05"; // HPB取り込み予約の色（未確定の印）
+  const isHpbColor = (c) => (c || "").toLowerCase() === HPB_COLOR;
   const revertToCustomerColor = async (a) => {
     const custIdx = customers.findIndex(c => c.id === a.customerId);
     const color = APPT_COLORS[custIdx >= 0 ? custIdx % APPT_COLORS.length : 0];
-    await sb.from("appointments").update({ color }).eq("id", a.id);
+    const { error } = await sb.from("appointments").update({ color }).eq("id", a.id);
+    if (error) throw error;
+    // PATCHの戻り値では「0件更新（無言の失敗）」を検知できないため、読み戻して実際に変わったか確認する
+    const { data: chk, error: chkErr } = await sb.from("appointments").select("color").eq("id", a.id);
+    if (chkErr || !chk || !chk[0] || (chk[0].color || "").toLowerCase() !== color.toLowerCase()) throw new Error("色の更新を確認できませんでした");
     setAppointments(p => p.map(x => x.id === a.id ? { ...x, color } : x));
+    return color;
   };
 
   const handleConfirmKarte = (a) => {
@@ -6006,9 +6016,20 @@ function AppointmentsTab({ appointments, setAppointments, customers, setCustomer
     // アプリ内に既に来店記録(カルテ)がある方 = 情報入力なしでそのまま空カルテを作成
     const priorVisits = visits.filter(v => v.customerId === a.customerId).length;
     if (priorVisits > 0) {
-      createEmptyVisitFromAppt(a, { customerType: "existing" });
-      revertToCustomerColor(a);
-      notify("空のカルテを作成しました ✓");
+      if (confirmingRef.current.has(a.id)) return;
+      confirmingRef.current.add(a.id);
+      (async () => {
+        try {
+          const saved = await createEmptyVisitFromAppt(a, { customerType: "existing" });
+          if (!saved) { notify("カルテの作成に失敗しました。もう一度お試しください", "error"); return; }
+          try {
+            await revertToCustomerColor(a);
+            notify("空のカルテを作成しました ✓");
+          } catch (e) {
+            notify("カルテは作成しましたが色の更新に失敗しました。予約メニューの「確定色に戻す」から再試行できます", "error");
+          }
+        } finally { confirmingRef.current.delete(a.id); }
+      })();
       return;
     }
     // アプリ内にカルテが無い方 = お客様情報を入力してから空カルテを作成
@@ -6023,6 +6044,19 @@ function AppointmentsTab({ appointments, setAppointments, customers, setCustomer
       notes: cust?.notes || "",
       customerType: "new",
     });
+  };
+
+  // カルテ作成済みなのにHPB色（オレンジ）のまま残った予約の色だけを戻す受け皿
+  const handleRevertColorOnly = async (a) => {
+    closeTapMenu();
+    if (confirmingRef.current.has(a.id)) return;
+    confirmingRef.current.add(a.id);
+    try {
+      await revertToCustomerColor(a);
+      notify("色を戻しました（確定扱い） ✓");
+    } catch (e) {
+      notify("色の更新に失敗しました。通信環境を確認してもう一度お試しください", "error");
+    } finally { confirmingRef.current.delete(a.id); }
   };
   // ── 仮予約(LINE手動確定モード)の確定 / 別日時の促し ──
   const handleConfirmBooking = async (a) => {
@@ -6052,13 +6086,19 @@ function AppointmentsTab({ appointments, setAppointments, customers, setCustomer
     if (!confirmForm.name) return notify("氏名を入力してください", "error");
     const appt = appointments.find(a => a.id === confirmForm.apptId);
     if (!appt) { setConfirmForm(null); return; }
+    if (confirmingRef.current.has(appt.id)) return;
+    confirmingRef.current.add(appt.id);
     const bd = bdayToStored(confirmForm.birthday);
     await sb.from("customers").update({ name: confirmForm.name, kana: confirmForm.kana, phone: confirmForm.phone, birthday: bd, gender: confirmForm.gender, notes: confirmForm.notes }).eq("id", appt.customerId);
     setCustomers(p => p.map(c => c.id === appt.customerId ? { ...c, name: confirmForm.name, kana: confirmForm.kana, phone: confirmForm.phone, birthday: bd, gender: confirmForm.gender, notes: confirmForm.notes } : c));
-    await createEmptyVisitFromAppt(appt, { customerType: confirmForm.customerType });
-    await revertToCustomerColor(appt);
+    const savedVisit = await createEmptyVisitFromAppt(appt, { customerType: confirmForm.customerType });
+    if (!savedVisit) { confirmingRef.current.delete(appt.id); return; }
+    let colorFailed = false;
+    try { await revertToCustomerColor(appt); } catch (e) { colorFailed = true; }
     setConfirmForm(null);
-    notify("カルテを作成しました ✓");
+    confirmingRef.current.delete(appt.id);
+    if (colorFailed) notify("カルテを作成しました（色の更新に失敗。予約メニューの「確定色に戻す」から再試行できます）", "error");
+    else notify("カルテを作成しました ✓");
   };
   // ── 予約者の変更(8/7) ──
   // HPB予約は「予約を取った人のアカウント」で入るため、実際の来店者(お子様・旦那様など)と異なることがある。
@@ -6645,6 +6685,11 @@ function AppointmentsTab({ appointments, setAppointments, customers, setCustomer
                 const newVisit = { customerId: a.customerId, date: a.date, time: a.time, paid: true, menus: result.menus, products: result.products, total: result.total, paymentMethod: result.paymentMethod, paidAt: nowTimeStr(), hpbPoint: result.hpbPoint||0, appointmentId: a.id };
                 if (addVisit) await addVisit(newVisit);
               }
+              // 「確定を確認」を経ずに会計したHPB予約は、ここで色も戻す（失敗しても会計は完了扱い）
+              if (isHpbColor(latestAppt.color)) {
+                try { await revertToCustomerColor(latestAppt); }
+                catch (e) { notify("会計は完了しました（色の更新に失敗。予約メニューの「確定色に戻す」から再試行できます）", "error"); }
+              }
               setShowCheckoutAppt(null);
             }} onDeleted={() => {
               setAppointments(p => p.map(ap => ap.id === a.id ? {...ap, paid:false} : ap));
@@ -6699,6 +6744,12 @@ function AppointmentsTab({ appointments, setAppointments, customers, setCustomer
               <path d="M8 12.5l2.5 2.5L16 9.5"/>
             </svg>
           ),
+          "確定色に戻す": (
+            <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#e8924a" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 2.7s6.5 7.1 6.5 11.3a6.5 6.5 0 1 1-13 0C5.5 9.8 12 2.7 12 2.7z"/>
+              <path d="M9.2 14.2l2 2 3.6-3.9"/>
+            </svg>
+          ),
           "予約を確定": (
             <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#06c755" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/>
@@ -6730,6 +6781,7 @@ function AppointmentsTab({ appointments, setAppointments, customers, setCustomer
             { label: "別日時を促す", color: "#e8a13a", action: () => handlePromptReschedule(a) },
           ] : []),
           ...(hasLinkedVisit || isPending ? [] : [{ label: "確定を確認", color: "#06955f", action: () => handleConfirmKarte(a) }]),
+          ...(hasLinkedVisit && !isPending && isHpbColor(a.color) ? [{ label: "確定色に戻す", color: "#e8924a", action: () => handleRevertColorOnly(a) }] : []),
           { label: "お会計", color: "#7a6848", action: () => { setShowCheckoutAppt(a); closeTapMenu(); } },
           { label: "カルテ詳細", color: "#7a6848", action: () => { setShowKarteAppt(a); closeTapMenu(); } },
           { label: "予約編集", color: "#7a6848", action: () => handleEditOpen(a) },
