@@ -2066,6 +2066,9 @@ function KarteDetail({ visit: v, customer: c, menus: allMenus, products: allProd
   const [photoBusy, setPhotoBusy] = useState(false); // 写真の変換・保存中
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [zoomPhoto, setZoomPhoto] = useState(null);
+  const [photoDelTarget, setPhotoDelTarget] = useState(null);
+  const photoDelLock = useRef(false);
+  useEffect(() => { setPhotoDelTarget(null); photoDelLock.current = false; }, [v.id]);
   const [memo, setMemo] = useState(v.notes || "");
   const [editMemo, setEditMemo] = useState(false);
   const [showMemoPage, setShowMemoPage] = useState(false);
@@ -2152,6 +2155,27 @@ function KarteDetail({ visit: v, customer: c, menus: allMenus, products: allProd
       });
     var vSetter = setVisitsRaw || setVisits;
     if (vSetter) vSetter(function(p) { return p.map(function(x) { return x.id === v.id ? {...x, beforeImgs: before, afterImgs: after, otherImgs: other} : x; }); });
+  };
+
+  const confirmPhotoDelete = function() {
+    if (photoDelLock.current) return;
+    photoDelLock.current = true;
+    var t = photoDelTarget;
+    setPhotoDelTarget(null);
+    if (!t || !photosReady) return;
+    var tab = tabDefs.find(function(d) { return d.key === t.key; });
+    if (!tab) return;
+    var arr = tab.imgs;
+    var idx = (arr[t.idx] && arr[t.idx].url === t.url) ? t.idx : arr.findIndex(function(x) { return x.url === t.url; });
+    if (idx < 0) return;
+    photosDirty.current = true;
+    var next = arr.filter(function(_, j) { return j !== idx; });
+    tab.setImgs(next);
+    var nb = t.key === "before" ? next : beforeImgs;
+    var na = t.key === "after" ? next : afterImgs;
+    var no = t.key === "other" ? next : otherImgs;
+    if (t.key === curTab.key) { setSelectedIdx(function(s) { return idx < s ? s - 1 : Math.min(s, Math.max(0, next.length - 1)); }); }
+    savePhotos(nb, na, no);
   };
 
   const saveMemo = function() {
@@ -2306,6 +2330,16 @@ function KarteDetail({ visit: v, customer: c, menus: allMenus, products: allProd
           <div onClick={() => setZoomPhoto(null)} style={{ position:"fixed", top:0, left:0, right:0, bottom:0, zIndex:10000, background:"#000", display:"flex", alignItems:"center", justifyContent:"center", touchAction:"none", overscrollBehavior:"contain" }}>
             <img src={zoomPhoto} alt="" style={{ maxWidth:"100%", maxHeight:"100%", objectFit:"contain" }} />
           </div>, document.body)}
+        {photoDelTarget && ReactDOM.createPortal(
+          <div onClick={(e) => { e.stopPropagation(); if (e.target === e.currentTarget) setPhotoDelTarget(null); }} style={{ position:"fixed", top:0, left:0, right:0, bottom:0, background:"rgba(0,0,0,0.5)", zIndex:10001, display:"flex", alignItems:"center", justifyContent:"center" }}>
+            <div onClick={(e) => e.stopPropagation()} style={{ background:"#fff", borderRadius:16, padding:"20px 24px", width:"80%", maxWidth:320, textAlign:"center", boxShadow:"0 8px 32px rgba(0,0,0,0.2)" }}>
+              <img src={photoDelTarget.url} alt="" style={{ maxWidth:"100%", maxHeight:180, objectFit:"contain", borderRadius:8, marginBottom:12 }} />
+              <div style={{ fontWeight:800, fontSize:16, marginBottom:6 }}>この写真を削除しますか？</div>
+              <div style={{ fontSize:12, color:C.sub, marginBottom:20 }}>削除すると元に戻せません</div>
+              <button onClick={confirmPhotoDelete} style={{ width:"100%", padding:"12px", borderRadius:12, border:"none", background:"#ff3b30", color:"#fff", fontWeight:800, fontSize:15, cursor:"pointer", marginBottom:10 }}>削除する</button>
+              <button onClick={() => setPhotoDelTarget(null)} style={{ width:"100%", padding:"12px", borderRadius:12, border:`1px solid ${C.border}`, background:"#fff", color:C.text, fontWeight:700, fontSize:15, cursor:"pointer" }}>キャンセル</button>
+            </div>
+          </div>, document.body)}
         <div style={{ display:"flex", overflowX:"auto" }}>
           {curTab.imgs.map(function(img, i) {
             return (
@@ -2313,13 +2347,8 @@ function KarteDetail({ visit: v, customer: c, menus: allMenus, products: allProd
                 <img src={img.url} alt="" style={{ width:"100%", height:"100%", objectFit:"cover", border: selectedIdx===i ? "3px solid #fff" : "none", boxSizing:"border-box" }} />
                 {photosReady && <button onClick={(e) => { e.stopPropagation();
                   if (!photosReady) return;
-                  photosDirty.current = true;
-                  var next = curTab.imgs.filter(function(_,idx){ return idx!==i; });
-                  curTab.setImgs(next);
-                  var nb=curTab.key==="before"?next:beforeImgs;
-                  var na=curTab.key==="after"?next:afterImgs;
-                  var no=curTab.key==="other"?next:otherImgs;
-                  savePhotos(nb,na,no);
+                  photoDelLock.current = false;
+                  setPhotoDelTarget({ key: curTab.key, idx: i, url: img.url });
                 }} style={{ position:"absolute", top:2, right:2, background:"rgba(0,0,0,0.6)", border:"none", borderRadius:"50%", width:18, height:18, color:"#fff", fontSize:9, cursor:"pointer" }}>✕</button>}
               </div>
             );
@@ -5739,7 +5768,7 @@ const DAY_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
 const HOUR_START = 6;
 const HOUR_END = 23;
 const CELL_H = 60;
-const APP_VERSION = "v2026.12.07-b"; // アプリのバージョン（起動画面とホーム最下部に表示）
+const APP_VERSION = "v2026.12.07-c"; // アプリのバージョン（起動画面とホーム最下部に表示）
 
 // Get business open/close hours for a date
 function getBizForDate(date, bizHours, closedDaysOfWeek, personalHolidays) {
