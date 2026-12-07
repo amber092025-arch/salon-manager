@@ -16,8 +16,8 @@
     html, body { height: 100%; overflow: hidden; } /* 実際のスクロールはアプリ内のコンテンツ領域が担う(下部ナビをposition:fixedにしないための土台) */
     body { font-family: -apple-system, 'Hiragino Sans', sans-serif; background: #faf8f4; }
     #root { max-width: 480px; margin: 0 auto; height: 100%; }
-  .photo-preview { height: 375px !important; max-height: 375px !important; overflow: hidden !important; position: relative; flex-shrink: 0; }
-  .photo-preview img { width: 100%; height: 375px !important; max-height: 375px !important; object-fit: cover; display: block; }
+  .photo-preview { height: min(62vh, 520px) !important; max-height: min(62vh, 520px) !important; overflow: hidden !important; position: relative; flex-shrink: 0; }
+  .photo-preview img { width: 100%; height: 100% !important; max-height: 100% !important; object-fit: contain; display: block; }
   input[type="date"] { -webkit-appearance: none; appearance: none; }
   input[type="date"]::-webkit-date-and-time-value { text-align: left; }
   </style>
@@ -2065,6 +2065,7 @@ function KarteDetail({ visit: v, customer: c, menus: allMenus, products: allProd
   const [photoTab, setPhotoTab] = useState("after");
   const [photoBusy, setPhotoBusy] = useState(false); // 写真の変換・保存中
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [zoomPhoto, setZoomPhoto] = useState(null);
   const [memo, setMemo] = useState(v.notes || "");
   const [editMemo, setEditMemo] = useState(false);
   const [showMemoPage, setShowMemoPage] = useState(false);
@@ -2114,12 +2115,17 @@ function KarteDetail({ visit: v, customer: c, menus: allMenus, products: allProd
       if (done) return;
       try {
         var canvas = document.createElement("canvas");
-        var MAX = 800;
+        var MAX = 1200;
         var ratio = Math.min(MAX/img.width, MAX/img.height, 1);
         canvas.width = Math.max(1, Math.round(img.width * ratio));
         canvas.height = Math.max(1, Math.round(img.height * ratio));
-        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
-        var out = canvas.toDataURL("image/jpeg", 0.6);
+        var ctx2 = canvas.getContext("2d");
+        ctx2.imageSmoothingEnabled = true;
+        ctx2.imageSmoothingQuality = "high";
+        ctx2.drawImage(img, 0, 0, canvas.width, canvas.height);
+        var out = canvas.toDataURL("image/jpeg", 0.8);
+        if (out && out.length > 450000) { out = canvas.toDataURL("image/jpeg", 0.7); }
+        console.log("[compressImg]", canvas.width, canvas.height, Math.round((out ? out.length : 0) / 1024) + "KB");
         if (!out || out.length < 100) { fail("変換結果が空"); return; }
         done = true; clearTimeout(timer);
         cb(out);
@@ -2287,8 +2293,8 @@ function KarteDetail({ visit: v, customer: c, menus: allMenus, products: allProd
           })}
         </div>
         {curTab.imgs.length > 0 ? (
-          <div className="photo-preview" style={{ position:"relative", background:"#000", width:"100%", height:200, overflow:"hidden" }}>
-            <img src={curTab.imgs[selectedIdx] ? curTab.imgs[selectedIdx].url : curTab.imgs[0].url} alt="" style={{ display:"block", width:"100%", height:"100%", maxHeight:200, objectFit:"cover" }} />
+          <div className="photo-preview" style={{ position:"relative", background:"#000", width:"100%", overflow:"hidden" }}>
+            <img src={curTab.imgs[selectedIdx] ? curTab.imgs[selectedIdx].url : curTab.imgs[0].url} alt="" style={{ display:"block", width:"100%", height:"100%", objectFit:"contain", cursor:"pointer" }} onClick={() => setZoomPhoto(curTab.imgs[selectedIdx] ? curTab.imgs[selectedIdx].url : curTab.imgs[0].url)} />
           </div>
         ) : (
           <div style={{ height:100, background:"#f0f0f0", display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", gap:4 }}>
@@ -2296,6 +2302,10 @@ function KarteDetail({ visit: v, customer: c, menus: allMenus, products: allProd
             <span style={{ fontSize:12, color:C.sub }}>{curTab.label}写真（最大5枚）</span>
           </div>
         )}
+        {zoomPhoto && ReactDOM.createPortal(
+          <div onClick={() => setZoomPhoto(null)} style={{ position:"fixed", top:0, left:0, right:0, bottom:0, zIndex:10000, background:"#000", display:"flex", alignItems:"center", justifyContent:"center", touchAction:"none", overscrollBehavior:"contain" }}>
+            <img src={zoomPhoto} alt="" style={{ maxWidth:"100%", maxHeight:"100%", objectFit:"contain" }} />
+          </div>, document.body)}
         <div style={{ display:"flex", overflowX:"auto" }}>
           {curTab.imgs.map(function(img, i) {
             return (
@@ -5729,7 +5739,7 @@ const DAY_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
 const HOUR_START = 6;
 const HOUR_END = 23;
 const CELL_H = 60;
-const APP_VERSION = "v2026.12.07-a"; // アプリのバージョン（起動画面とホーム最下部に表示）
+const APP_VERSION = "v2026.12.07-b"; // アプリのバージョン（起動画面とホーム最下部に表示）
 
 // Get business open/close hours for a date
 function getBizForDate(date, bizHours, closedDaysOfWeek, personalHolidays) {
