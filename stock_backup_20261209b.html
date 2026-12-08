@@ -1,0 +1,1785 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="在庫管理" />
+  <link rel="apple-touch-icon" href="icon_stock.png" />
+  <link rel="icon" href="icon_stock.png" />
+  <title>在庫管理 | Amber</title>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
+  <script src="https://unpkg.com/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body { font-family: -apple-system, 'Hiragino Sans', sans-serif; background: #faf8f4; }
+    #root { max-width: 480px; margin: 0 auto; }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useMemo, useRef } = React;
+
+// 初期パスコード（アプリ本体の「その他 > 経費ページ パスコード」と共通）
+const DEFAULT_PIN = "0000";
+
+const SUPABASE_URL = "https://db.salon-amber.jp";
+const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzg2MDEwNTcxLCJleHAiOjE5NDM2OTA1NzF9.WFg5tnC-_1GFn40wKdPTdEUTAsdfzbEPAvXh2ddGzvk";
+const HDRS = { "apikey": SUPABASE_KEY, "Authorization": "Bearer " + SUPABASE_KEY, "Content-Type": "application/json", "Prefer": "return=representation" };
+
+const C = { bg:"#faf8f4", card:"#ffffff", border:"#ece7df", text:"#2a2218", sub:"#9a9088", accent:"#7a6848", red:"#ff3b30", orange:"#e8924a", green:"#6aaa7a" };
+const yen = n => "¥" + (n||0).toLocaleString();
+
+const fromDb = r => ({ id:r.id, name:r.name, price:r.price||0, cost:r.cost||0, stock:r.stock||0, minStock:r.min_stock||3, category:r.category||"", subCategory:r.sub_category||"", placeholder:r.placeholder||false, sortOrder:r.sort_order||0, productCode:(r.product_code||"").trim(), isPublic:r.is_public||false });
+
+// あいまい照合用の正規化：空白除去・小文字化・カタカナ→ひらがな・全角英数→半角
+const normalize = s => (s||"").toLowerCase()
+  .replace(/[\s　]/g,"")
+  .replace(/[\u30A1-\u30F6]/g, ch => String.fromCharCode(ch.charCodeAt(0)-0x60))
+  .replace(/[Ａ-Ｚａ-ｚ０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0)-0xFEE0));
+
+// 音声入力共通フック：マイクボタンから検索欄などにテキストを流し込む(iOS Safari前提、非対応ブラウザではsupported=falseでボタン自体を出さない)
+// status: idle→starting(タップ直後〜接続+安全バッファ待ち)→listening(合図音を鳴らして「話してOK」を通知)
+// onstartが発火しても実際の音声キャプチャがすぐには安定しないため、onstart後にREADY_BUFFER_MSだけ余裕を持たせてから合図音+赤表示にしている
+const READY_BUFFER_MS = 500;
+
+const useVoiceInput = (onResult) => {
+  const [status, setStatus] = useState("idle");
+  const recRef = useRef(null);
+  const bufferTimerRef = useRef(null);
+  const audioCtxRef = useRef(null);
+  const SR = typeof window !== "undefined" && (window.SpeechRecognition || window.webkitSpeechRecognition);
+
+  const clearBufferTimer = () => { if (bufferTimerRef.current) { clearTimeout(bufferTimerRef.current); bufferTimerRef.current = null; } };
+
+  const playReadyBeep = () => {
+    try {
+      const ctx = audioCtxRef.current;
+      if (!ctx) return;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.frequency.value = 880;
+      gain.gain.setValueAtTime(0.15, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.15);
+    } catch (e) {}
+  };
+
+  const toggle = () => {
+    if (status === "listening") { recRef.current && recRef.current.stop(); return; }
+    if (status === "starting" || !SR) return;
+
+    // タップ直後(ユーザー操作と直結したタイミング)でAudioContextを用意しておく。
+    // setTimeoutの中で新規生成すると自動再生制限で音が鳴らないことがあるため、ここで先に確保する
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        if (!audioCtxRef.current) audioCtxRef.current = new AC();
+        if (audioCtxRef.current.state === "suspended") audioCtxRef.current.resume();
+      }
+    } catch (e) {}
+
+    setStatus("starting");
+    try {
+      const rec = new SR();
+      rec.lang = "ja-JP";
+      rec.interimResults = false;
+      rec.continuous = false;
+      rec.onstart = () => {
+        bufferTimerRef.current = setTimeout(() => {
+          setStatus("listening");
+          playReadyBeep();
+        }, READY_BUFFER_MS);
+      };
+      rec.onresult = (e) => {
+        const text = e.results[e.results.length - 1][0].transcript;
+        onResult(text);
+      };
+      rec.onerror = () => { clearBufferTimer(); setStatus("idle"); };
+      rec.onend = () => { clearBufferTimer(); setStatus("idle"); recRef.current = null; };
+      recRef.current = rec;
+      rec.start();
+    } catch (err) { setStatus("idle"); }
+  };
+
+  return { toggle, supported: !!SR, listening: status === "listening", starting: status === "starting" };
+};
+
+// ネットワーク起因の一時的な失敗を吸収するため、失敗時は少し待って自動で再試行する
+const withRetry = async (fn, attempts = 3, delayMs = 1000) => {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try { return await fn(); }
+    catch (e) { lastErr = e; if (i < attempts - 1) await new Promise(r => setTimeout(r, delayMs)); }
+  }
+  throw lastErr;
+};
+
+// OCRテキストの各行を商品と照合。①商品コード（数字）優先 → ②商品名あいまい照合
+const matchReceiptLines = (text, products) => {
+  const lines = (text||"").split(/\n/).map(l=>l.trim()).filter(Boolean);
+  const real = products.filter(p => !p.placeholder && p.name);
+  const matches = []; const unmatched = [];
+  const addMatch = (p, qty) => {
+    const ex = matches.find(m => m.product.id === p.id);
+    if (ex) ex.qty += qty; else matches.push({ product: p, qty });
+  };
+  lines.forEach(line => {
+    // 数量推定：納品書は「…80g 数量 単価」の並びのため末尾から走査。
+    // g付き=容量、3桁以上=単価/金額/コード として除外し、1〜99を数量とみなす
+    let qty = 1;
+    const toks = line.match(/\d[\d,]*g?/g) || [];
+    for (let i = toks.length - 1; i >= 0; i--) {
+      const t = toks[i];
+      if (t.endsWith("g")) continue;
+      const plain = t.replace(/,/g,"");
+      if (plain.length >= 3) continue;
+      const n = parseInt(plain);
+      if (n >= 1 && n <= 99) { qty = n; break; }
+    }
+    // ①商品コード照合（最優先・完全一致）
+    const codes = line.match(/\d{4,7}/g) || [];
+    let hit = null;
+    for (const c of codes) {
+      hit = real.find(p => p.productCode && p.productCode === c) || null;
+      if (hit) break;
+    }
+    // ②商品名あいまい照合（フォールバック）
+    if (!hit) {
+      const nl = normalize(line);
+      if (nl.length >= 2) {
+        real.forEach(p => {
+          const np = normalize(p.name);
+          if (np.length >= 2 && (nl.includes(np) || np.includes(nl))) {
+            if (!hit || np.length > normalize(hit.name).length) hit = p;
+          }
+        });
+      }
+    }
+    if (hit) addMatch(hit, qty);
+    else {
+      if (/[ぁ-んァ-ヶ一-龠a-zA-Zａ-ｚＡ-Ｚ]{2,}/.test(line) && !/合計|小計|消費税|税込|税抜|請求|納品|御中|様|TEL|FAX|〒|株式会社|有限会社|振込|銀行|支店/.test(line)) unmatched.push(line);
+    }
+  });
+  return { matches, unmatched };
+};
+
+const css = {
+  card: { background:C.card, borderRadius:14, padding:14, marginBottom:12, boxShadow:"0 1px 3px rgba(0,0,0,0.08)" },
+  input: { width:"100%", boxSizing:"border-box", border:"1px solid "+C.border, borderRadius:10, padding:"11px 13px", fontSize:16, background:"#fff", color:C.text, outline:"none", fontFamily:"inherit" },
+  label: { fontSize:12, color:C.sub, fontWeight:700, marginBottom:6 },
+};
+
+const STOCK_VERSION = "v2026.12.09-a"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
+
+// ── 棚卸・発注リスト用ヘルパー (v2026.12.07-a) ──
+const stNorm = s => (s || "").normalize("NFKC");
+const stSupplier = p => {
+  const n = stNorm(p.name);
+  if (n.includes("BLカラー") || n.includes("クオルシア")) return "岡本商会";
+  if ((p.subCategory || "").trim() === "ミルボン") return "ミルボン";
+  return "フユヒロ";
+};
+const stSectionKey = p => (p.category || "未分類") + "｜" + ((p.subCategory || "").trim() || "未分類");
+
+function App() {
+  const [authed, setAuthed] = useState(localStorage.getItem("stock_auth") === "1");
+  const [pinInput, setPinInput] = useState("");
+  const [pinError, setPinError] = useState("");
+  const [checking, setChecking] = useState(false);
+
+  const [view, setView] = useState(() => (location.hash === "#stocktake" ? "stocktake" : "gyomu")); // gyomu | hanbai（#stocktakeで開くと棚卸タブから開始）
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [toast, setToast] = useState(null);
+
+  const [products, setProducts] = useState([]);
+  const [shopCats, setShopCats] = useState([]);
+  const [movements, setMovements] = useState([]);
+  const [recordDate, setRecordDate] = useState(""); // 入出庫の記録日(空欄=今日)。過去日付での入庫記録に使う
+  const [movLoading, setMovLoading] = useState(false);
+  // ── 棚卸・発注リスト (v2026.12.07-a) ──
+  const [stMode, setStMode] = useState("take"); // take | order
+  const [stLatest, setStLatest] = useState({}); // {productId: {u, o, s, at}} 最新の棚卸結果
+  const [stLog, setStLog] = useState([]); // 棚卸ログ(settings保存)
+  const [stLoaded, setStLoaded] = useState(false);
+  const [stOpen, setStOpen] = useState(""); // 開いているセクションキー
+  const [stEdits, setStEdits] = useState({}); // {productId: {u, o, stockAtEdit}} 入力中(下書き)
+  const [stConfirm, setStConfirm] = useState(null); // 確認表示中のセクションキー
+  const [stBusy, setStBusy] = useState(false);
+  const [stRowState, setStRowState] = useState({}); // {productId: {stage, base}} 失敗時の再実行用
+  const [stResult, setStResult] = useState("");
+
+
+  const emptyForm = { name:"", code:"", category:"", subCategory:"", price:"", cost:"", stock:"", minStock:"3", isPublic:false };
+  const [modal, setModal] = useState(null); // { mode:"add"|"edit", id? }
+  const [selectMode, setSelectMode] = useState(false);
+  const [openCats, setOpenCats] = useState({});
+  const [searchText, setSearchText] = useState(""); // 商品名・商品コードのあいまい検索
+  const voiceSearch = useVoiceInput(setSearchText);
+  const [openSubs, setOpenSubs] = useState({});
+  const [selectedIds, setSelectedIds] = useState(new Set());
+  const [bulkEditModal, setBulkEditModal] = useState(null);
+  const [form, setForm] = useState(emptyForm);
+
+  // 納品書/カラータグ読み取り
+  const [scanModal, setScanModal] = useState(null); // { text, result, dir:"in"|"out" }
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [ocrProgress, setOcrProgress] = useState(0);
+  const cameraInputRef = useRef(null);
+  const libInputRef = useRef(null);
+  const ocrServiceRef = useRef(null);
+
+  // 画像→テキスト（PaddleOCR.js／PP-OCRv5、ブラウザ内で完結・API不要）
+  const ocrImage = async (file) => {
+    if (!file) return;
+    setOcrBusy(true); setOcrProgress(0);
+    try {
+      // 大きい写真は縮小してから認識（速度改善）
+      const bmp = await createImageBitmap(file);
+      const scale = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(bmp.width * scale);
+      canvas.height = Math.round(bmp.height * scale);
+      const ctx = canvas.getContext("2d");
+      ctx.filter = "grayscale(1) contrast(1.5)";
+      ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      let service = ocrServiceRef.current;
+      if (!service) {
+        service = await withRetry(async () => {
+          const dynImport = new Function("specifier", "return import(specifier)");
+          const { PaddleOcrService } = await dynImport("https://esm.sh/ppu-paddle-ocr/web");
+          const MODEL_BASE = "https://media.githubusercontent.com/media/PT-Perkasa-Pilar-Utama/ppu-paddle-ocr-models/refs/heads/main";
+          const DICT_BASE = "https://raw.githubusercontent.com/PT-Perkasa-Pilar-Utama/ppu-paddle-ocr-models/refs/heads/main";
+          const s = new PaddleOcrService({
+            model: {
+              detection: MODEL_BASE + "/detection/PP-OCRv5_mobile_det_infer.onnx",
+              recognition: MODEL_BASE + "/recognition/multi/japan/v3/japan_PP-OCRv3_mobile_rec_infer.onnx",
+              charactersDictionary: DICT_BASE + "/recognition/multi/japan/v3/japan_dict.txt",
+            },
+          });
+          await s.initialize();
+          return s;
+        });
+        ocrServiceRef.current = service; // 初期化済みインスタンスを保持し、次回以降はモデル再取得なしで使い回す
+      }
+      const result = await withRetry(() => service.recognize(canvas), 2, 800);
+      const text = (result.text || "").trim();
+      if (!text) { notify("文字を読み取れませんでした","error"); }
+      else {
+        setScanModal(p => p ? ({ ...p, text: (p.text ? p.text + "\n" : "") + text }) : p);
+        notify("読み取りました(v8-japan-v3) ✓ 内容を確認して照合してください");
+      }
+    } catch(e) {
+      notify("v8-japan-v3 失敗: " + String((e && e.message) || e).slice(0, 150), "error");
+    }
+    setOcrBusy(false); setOcrProgress(0);
+  };
+
+  const applyScan = async () => {
+    const targets = (scanModal.result?.matches || []).filter(m => m.qty > 0);
+    if (!targets.length) return notify("数量が入っている商品がありません","error");
+    setSaving(true);
+    try {
+      for (const m of targets) {
+        const cur = products.find(x => x.id === m.product.id) || m.product;
+        const delta = scanModal.dir === "out" ? -m.qty : m.qty;
+        const ns = Math.max(0, (cur.stock||0) + delta);
+        const res = await fetch(SUPABASE_URL + "/rest/v1/products?id=eq." + m.product.id, { method:"PATCH", headers:HDRS, body: JSON.stringify({ stock: ns }) });
+        if (!res.ok) throw new Error();
+        setProducts(prev => prev.map(x => x.id===m.product.id ? { ...x, stock: ns } : x));
+        logStockMovement(cur, delta);
+      }
+      notify(targets.length + "品を" + (scanModal.dir==="out"?"出庫":"入庫") + "しました ✓");
+      setScanModal(null);
+    } catch(e) { notify("保存に失敗しました","error"); }
+    setSaving(false);
+  };
+
+  const notify = (msg, type) => { setToast({ msg, type }); setTimeout(() => setToast(null), 2000); };
+
+  const reload = async () => {
+    try {
+      setLoadError(false);
+      const [pRes, sRes] = await Promise.all([
+        fetch(SUPABASE_URL + "/rest/v1/products?select=id,name,price,cost,stock,min_stock,category,sub_category,placeholder,sort_order,product_code,is_public&order=sort_order", { headers: HDRS }),
+        fetch(SUPABASE_URL + "/rest/v1/settings?select=value&key=eq.shopCategoryList", { headers: HDRS }),
+      ]);
+      if (!pRes.ok || !sRes.ok) throw new Error();
+      const pRows = await pRes.json();
+      setProducts(pRows.map(fromDb));
+      const sRows = await sRes.json();
+      if (sRows.length && sRows[0].value) { try { setShopCats(JSON.parse(sRows[0].value)||[]); } catch(e) { setShopCats([]); } }
+      else setShopCats([]);
+    } catch(e) { setLoadError(true); }
+    finally { setLoading(false); }
+  };
+  useEffect(() => { if (authed) { setLoading(true); reload(); } }, [authed]);
+  // ── 棚卸・発注リストのロジック (v2026.12.07-a) ──
+  // 在庫数(stock)は「未開封」の数。開封した時点で出庫として減らす運用が前提。
+  // 使いかけ(o)は products.stock には入れず、settings の stocktakeLatest にだけ持つ。
+  const stBtn = { width:30, height:30, borderRadius:8, border:"1px solid "+C.border, background:"#fff", fontSize:16, fontWeight:700, color:C.text, cursor:"pointer" };
+  const stFetchSetting = async (key) => {
+    try {
+      const res = await fetch(SUPABASE_URL + "/rest/v1/settings?select=value&key=eq." + encodeURIComponent(key), { headers: HDRS });
+      const rows = await res.json();
+      if (rows && rows[0] && rows[0].value) { try { return JSON.parse(rows[0].value); } catch (e) { return null; } }
+    } catch (e) {}
+    return null;
+  };
+  const stSaveSetting = async (key, obj) => {
+    const cur = await fetch(SUPABASE_URL + "/rest/v1/settings?select=id&key=eq." + encodeURIComponent(key), { headers: HDRS }).then(r => r.json()).catch(() => []);
+    if (cur && cur.length) await fetch(SUPABASE_URL + "/rest/v1/settings?key=eq." + encodeURIComponent(key), { method:"PATCH", headers:HDRS, body: JSON.stringify({ value: JSON.stringify(obj) }) });
+    else await fetch(SUPABASE_URL + "/rest/v1/settings", { method:"POST", headers:HDRS, body: JSON.stringify({ key, value: JSON.stringify(obj) }) });
+  };
+  useEffect(() => {
+    if (!authed || view !== "stocktake" || stLoaded) return;
+    (async () => {
+      const lat = await stFetchSetting("stocktakeLatest");
+      const log = await stFetchSetting("stocktakeLog");
+      if (lat && typeof lat === "object") setStLatest(lat);
+      if (Array.isArray(log)) setStLog(log);
+      try {
+        const raw = localStorage.getItem("stocktakeDraftV1");
+        if (raw) {
+          const d = JSON.parse(raw);
+          if (d && d.savedAt && Date.now() - d.savedAt < 7 * 24 * 3600 * 1000 && d.items) setStEdits(d.items);
+        }
+      } catch (e) {}
+      setStLoaded(true);
+    })();
+  }, [authed, view, stLoaded]);
+  useEffect(() => {
+    if (!stLoaded) return;
+    try {
+      if (Object.keys(stEdits).length) localStorage.setItem("stocktakeDraftV1", JSON.stringify({ savedAt: Date.now(), items: stEdits }));
+      else localStorage.removeItem("stocktakeDraftV1");
+    } catch (e) {}
+  }, [stEdits, stLoaded]);
+  useEffect(() => {
+    if (view !== "stocktake" || !Object.keys(stEdits).length) return;
+    const h = e => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", h);
+    return () => window.removeEventListener("beforeunload", h);
+  }, [view, stEdits]);
+  const stSetEdit = (p, patch) => setStEdits(prev => {
+    const base = prev[p.id] || { u: Math.max(0, p.stock || 0), o: (stLatest[p.id] ? (stLatest[p.id].o || 0) : 0), stockAtEdit: p.stock || 0 };
+    return { ...prev, [p.id]: { ...base, ...patch } };
+  });
+  const stSections = useMemo(() => {
+    const map = {};
+    products.filter(p => !p.placeholder).forEach(p => {
+      const k = stSectionKey(p);
+      (map[k] = map[k] || []).push(p);
+    });
+    return Object.entries(map).sort((a, b) => a[0].localeCompare(b[0], "ja"));
+  }, [products]);
+  const stOrderList = useMemo(() => {
+    const list = [];
+    products.filter(p => !p.placeholder).forEach(p => {
+      const lat = stLatest[p.id];
+      let u = p.stock || 0, o = 0, est = false;
+      if (lat) {
+        const base = (lat.s !== undefined && lat.s !== null) ? lat.s : lat.u;
+        const diff = (p.stock || 0) - base;
+        u = Math.max(0, (lat.u || 0) + diff);
+        o = lat.o || 0;
+        est = diff !== 0;
+      }
+      const min = p.minStock || 0;
+      if ((p.stock || 0) <= min || u <= min) {
+        const qty = Math.max(1, min * 2 - u - o);
+        list.push({ p, u, o, est, qty, supplier: stSupplier(p) });
+      }
+    });
+    return list.sort((a, b) => a.supplier.localeCompare(b.supplier, "ja") || a.p.name.localeCompare(b.p.name, "ja"));
+  }, [products, stLatest]);
+  const stCopyOrders = async () => {
+    const groups = {};
+    stOrderList.forEach(x => { (groups[x.supplier] = groups[x.supplier] || []).push(x); });
+    const text = ["岡本商会", "ミルボン", "フユヒロ"].filter(s => groups[s]).map(s => "【" + s + "】\n" + groups[s].map(x => x.p.name + " ×" + x.qty).join("\n")).join("\n\n");
+    try { await navigator.clipboard.writeText(text); notify("発注リストをコピーしました ✓"); }
+    catch (e) {
+      const ta = document.createElement("textarea");
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); notify("発注リストをコピーしました ✓"); } catch (e2) { notify("コピーに失敗しました", "error"); }
+      document.body.removeChild(ta);
+    }
+  };
+  const stExecute = async (key, tItems) => {
+    setStBusy(true); setStResult("");
+    const done = [], failed = [];
+    const movementIds = [];
+    let diffCost = 0, valuation = 0;
+    const latestPatch = {};
+    for (const it of tItems) {
+      const p = it.p;
+      try {
+        const rows = await fetch(SUPABASE_URL + "/rest/v1/products?select=stock&id=eq." + p.id, { headers: HDRS }).then(r => r.json());
+        const fresh = rows && rows[0] ? (rows[0].stock || 0) : (p.stock || 0);
+        const saved = stRowState[p.id]; // {stage:"patched", base} 再実行時はPATCH済みで在庫が it.u になっている
+        let base;
+        if (saved && saved.stage === "patched" && fresh === it.u) {
+          base = saved.base; // PATCHは済んでいるので、差分の基準は初回の帳簿のまま
+        } else {
+          base = fresh;
+          if (it.u !== fresh) {
+            const res = await fetch(SUPABASE_URL + "/rest/v1/products?id=eq." + p.id + "&stock=eq." + fresh, { method: "PATCH", headers: { ...HDRS, Prefer: "return=representation" }, body: JSON.stringify({ stock: it.u }) });
+            const out = await res.json().catch(() => []);
+            if (!res.ok || !Array.isArray(out) || out.length === 0) throw new Error("patch");
+            setStRowState(prev => ({ ...prev, [p.id]: { stage: "patched", base: fresh } }));
+          }
+        }
+        const eff = it.u + it.o * 0.5;
+        valuation += eff * (p.cost || 0);
+        if (base > eff) diffCost += (base - eff) * (p.cost || 0);
+        if (it.u !== base) {
+          const res = await fetch(SUPABASE_URL + "/rest/v1/stock_movements", { method: "POST", headers: { ...HDRS, Prefer: "return=representation" }, body: JSON.stringify({ product_id: p.id, product_name: p.name, category: p.category || "", sub_category: p.subCategory || "", delta: it.u - base }) });
+          const out = await res.json().catch(() => []);
+          if (!res.ok) throw new Error("post");
+          if (Array.isArray(out) && out[0] && out[0].id) movementIds.push(out[0].id);
+        }
+        latestPatch[p.id] = { u: it.u, o: it.o, s: it.u, at: new Date().toISOString() };
+        done.push(p.id);
+      } catch (e) { failed.push(p.name); }
+    }
+    if (done.length) {
+      try {
+        const lat = (await stFetchSetting("stocktakeLatest")) || {};
+        const merged = { ...lat, ...latestPatch };
+        await stSaveSetting("stocktakeLatest", merged);
+        setStLatest(merged);
+        const log = (await stFetchSetting("stocktakeLog")) || [];
+        const now = new Date();
+        const round = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0");
+        const entry = { at: now.toISOString(), round, section: key, changed: done.length, diffCost: Math.round(diffCost), valuation: Math.round(valuation), movementIds };
+        const nextLog = [...(Array.isArray(log) ? log : []), entry].slice(-200);
+        await stSaveSetting("stocktakeLog", nextLog);
+        setStLog(nextLog);
+      } catch (e) { /* settings保存の失敗は在庫反映自体には影響しない */ }
+      setStEdits(prev => { const n = { ...prev }; done.forEach(id => delete n[id]); return n; });
+      setStRowState(prev => { const n = { ...prev }; done.forEach(id => delete n[id]); return n; });
+    }
+    setStBusy(false);
+    setStConfirm(null);
+    setStResult("確定しました：" + done.length + "件" + (failed.length ? "／失敗：" + failed.length + "件（" + failed.join("、") + "）。失敗した行だけ、もう一度「確定」を押せば再実行できます" : ""));
+    if (done.length) notify("棚卸を確定しました ✓");
+    reload();
+  };
+
+
+  useEffect(() => {
+    if (!authed || view !== "history" || movements.length > 0 || movLoading) return;
+    setMovLoading(true);
+    fetch(SUPABASE_URL + "/rest/v1/stock_movements?select=id,product_id,product_name,category,sub_category,delta,created_at&order=created_at.desc&limit=2000", { headers: HDRS })
+      .then(res => res.ok ? res.json() : Promise.reject())
+      .then(rows => setMovements(rows))
+      .catch(() => notify("入出庫履歴の取得に失敗しました", "error"))
+      .finally(() => setMovLoading(false));
+  }, [authed, view]);
+
+  // ── PIN（経費ページと共通：settings.expensePin） ──
+  const tryUnlock = async (v) => {
+    setChecking(true);
+    try {
+      const res = await fetch(SUPABASE_URL + "/rest/v1/settings?select=value&key=eq.expensePin", { headers: HDRS });
+      if (!res.ok) throw new Error();
+      const rows = await res.json();
+      let pin = DEFAULT_PIN;
+      if (rows.length && rows[0].value) { try { pin = JSON.parse(rows[0].value); } catch(e) { pin = rows[0].value; } }
+      if (String(v) === String(pin)) {
+        localStorage.setItem("stock_auth", "1");
+        setAuthed(true); setPinInput(""); setPinError("");
+      } else { setPinError("パスコードが違います"); setPinInput(""); }
+    } catch(e) { setPinError("通信エラー。電波状況を確認して再入力してください"); setPinInput(""); }
+    setChecking(false);
+  };
+  const lock = () => { localStorage.removeItem("stock_auth"); setAuthed(false); };
+
+  // ── 入出庫履歴を「選択中の月」だけ、業務/店販→カテゴリ→サブカテゴリで集計 ──
+  const [historyMonthOffset, setHistoryMonthOffset] = useState(0); // 0=今月、-1=先月、+1=来月
+  const [historyFilter, setHistoryFilter] = useState("all"); // "all" | "in" | "out" — 入庫合計/出庫合計ボックスをタップして切替
+  const historyTarget = (() => { const d = new Date(); d.setMonth(d.getMonth() + historyMonthOffset); return d; })();
+  const historyMonthKey = historyTarget.getFullYear() + "-" + String(historyTarget.getMonth()+1).padStart(2,"0");
+  const historyMonthLabel = historyTarget.getFullYear() + "年" + (historyTarget.getMonth()+1) + "月";
+
+  // UTCのcreated_atをJSTのカレンダー日に変換してから月を取り出す(そのままsliceすると
+  // JST深夜0時台〜朝9時前の記録が前日=前月のUTC日付になり、月境界でズレる問題があった)
+  const jstMonthKey = (isoStr) => {
+    if (!isoStr) return "";
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return "";
+    const jst = new Date(d.getTime() + 9 * 3600 * 1000);
+    return jst.getUTCFullYear() + "-" + String(jst.getUTCMonth() + 1).padStart(2, "0");
+  };
+
+  const monthlyMovements = useMemo(() => {
+    const productOf = (m) => products.find(x => x.id === m.product_id) || products.find(x => x.name === m.product_name);
+    const costOf = (m) => { const p = productOf(m); return p ? (p.cost || 0) : 0; };
+    const isShop = c => shopCats.includes(c);
+    const inMonth = movements.filter(m => jstMonthKey(m.created_at) === historyMonthKey);
+
+    // typeKey → category → subCategory → productName → {qty, amount, rows[], side}
+    const tree = {};
+    for (const m of inMonth) {
+      const side = m.delta > 0 ? "in" : m.delta < 0 ? "out" : null;
+      if (!side) continue;
+      const p = productOf(m);
+      // 記録(movement)自体にカテゴリ/サブカテゴリが無い場合(sub_category追加前の古い履歴)は、
+      // 商品の現在のカテゴリ/サブカテゴリで代用する(商品が削除済みなら未分類のまま)
+      const cat = m.category || (p ? (p.category || "未分類") : "未分類");
+      const rawSub = m.sub_category || (p ? p.subCategory : null);
+      const sub = (rawSub && rawSub !== "一般") ? rawSub : "未分類";
+      const typeKey = isShop(cat) ? "店販" : "業務";
+      const qty = Math.abs(m.delta);
+      const amount = qty * costOf(m);
+      tree[typeKey] = tree[typeKey] || {};
+      tree[typeKey][cat] = tree[typeKey][cat] || {};
+      tree[typeKey][cat][sub] = tree[typeKey][cat][sub] || {};
+      const bucket = tree[typeKey][cat][sub];
+      const e = bucket[m.product_name] = bucket[m.product_name] || { in: null, out: null };
+      const key = side;
+      e[key] = e[key] || { qty: 0, amount: 0, rows: [] };
+      e[key].qty += qty; e[key].amount += amount; e[key].rows.push(m);
+    }
+
+    const sumAmounts = (obj) => {
+      let inAmount = 0, outAmount = 0, inQty = 0, outQty = 0;
+      const walk = (o) => {
+        if (o && (o.in || o.out)) {
+          if (o.in) { inAmount += o.in.amount; inQty += o.in.qty; }
+          if (o.out) { outAmount += o.out.amount; outQty += o.out.qty; }
+          return;
+        }
+        Object.values(o).forEach(walk);
+      };
+      Object.values(obj).forEach(walk);
+      return { inAmount, outAmount, inQty, outQty };
+    };
+
+    const typeList = Object.keys(tree).sort().map(typeKey => {
+      const catList = Object.keys(tree[typeKey]).sort().map(cat => {
+        const subList = Object.keys(tree[typeKey][cat]).sort().map(sub => {
+          const entries = Object.entries(tree[typeKey][cat][sub]).sort((a,b) => {
+            const qa = (a[1].in?.qty||0) + (a[1].out?.qty||0), qb = (b[1].in?.qty||0) + (b[1].out?.qty||0);
+            return qb - qa;
+          });
+          return { sub, entries, ...sumAmounts({ [sub]: tree[typeKey][cat][sub] }) };
+        });
+        return { cat, subList, ...sumAmounts(tree[typeKey][cat]) };
+      });
+      return { typeKey, catList, ...sumAmounts(tree[typeKey]) };
+    });
+
+    const grand = sumAmounts(tree);
+    return { typeList, grand, hasData: inMonth.length > 0 };
+  }, [movements, products, shopCats, historyMonthKey]);
+
+  // 履歴の修正: その月・その商品の記録済み行のdeltaを直接増減する(在庫数そのものは変えない=記録だけを直す)
+  const adjustMovement = async (side, entry, dir) => {
+    const step = (side === "in" ? 1 : -1) * dir; // 入庫は+方向、出庫(使用)は-方向が「増やす」
+    const row = entry.rows[0];
+    if (!row) return;
+    if (dir < 0 && entry.qty <= 0) return;
+    const newDelta = row.delta + step;
+    try {
+      const sameSign = (side === "in" && newDelta > 0) || (side === "out" && newDelta < 0);
+      if (newDelta === 0 || !sameSign) {
+        const res = await fetch(SUPABASE_URL + "/rest/v1/stock_movements?id=eq." + row.id, { method: "DELETE", headers: HDRS });
+        if (!res.ok) throw new Error();
+        setMovements(prev => prev.filter(x => x.id !== row.id));
+      } else {
+        const res = await fetch(SUPABASE_URL + "/rest/v1/stock_movements?id=eq." + row.id, { method: "PATCH", headers: HDRS, body: JSON.stringify({ delta: newDelta }) });
+        if (!res.ok) throw new Error();
+        setMovements(prev => prev.map(x => x.id === row.id ? { ...x, delta: newDelta } : x));
+      }
+    } catch (e) { notify("履歴の修正に失敗しました", "error"); }
+  };
+
+  // ── グルーピング（業務/店販） ──
+  // ── アラート(要発注)関連 ──
+  const [alertExcludedTypes, setAlertExcludedTypes] = useState(new Set());
+  const [alertExcludedCats, setAlertExcludedCats] = useState(new Set());
+  const [alertExcludedSubs, setAlertExcludedSubs] = useState(new Set());
+  const toggleExcluded = (setFn, key) => setFn(prev => { const n = new Set(prev); n.has(key) ? n.delete(key) : n.add(key); return n; });
+
+  const lowStockAlert = useMemo(() => {
+    const isShop = c => shopCats.includes(c);
+    return products
+      .filter(p => !p.placeholder && (p.stock||0) <= (p.minStock||0))
+      .map(p => ({
+        ...p,
+        typeKey: isShop(p.category||"") ? "店販" : "業務",
+        catKey: p.category || "未分類",
+        subKey: (p.subCategory && p.subCategory !== "一般") ? p.subCategory : "未分類",
+      }))
+      .sort((a,b) => (a.stock - a.minStock) - (b.stock - b.minStock)); // 不足が大きいものを上に
+  }, [products, shopCats]);
+
+  const alertCatOptions = useMemo(() => [...new Set(lowStockAlert.map(p => p.catKey))].sort(), [lowStockAlert]);
+  const alertSubOptions = useMemo(() => [...new Set(lowStockAlert.map(p => p.subKey))].sort(), [lowStockAlert]);
+
+  const filteredAlert = useMemo(() => lowStockAlert.filter(p =>
+    !alertExcludedTypes.has(p.typeKey) && !alertExcludedCats.has(p.catKey) && !alertExcludedSubs.has(p.subKey)
+  ), [lowStockAlert, alertExcludedTypes, alertExcludedCats, alertExcludedSubs]);
+
+  const alertTree = useMemo(() => {
+    const tree = {};
+    for (const p of filteredAlert) {
+      tree[p.typeKey] = tree[p.typeKey] || {};
+      tree[p.typeKey][p.catKey] = tree[p.typeKey][p.catKey] || {};
+      tree[p.typeKey][p.catKey][p.subKey] = tree[p.typeKey][p.catKey][p.subKey] || [];
+      tree[p.typeKey][p.catKey][p.subKey].push(p);
+    }
+    return Object.keys(tree).sort().map(typeKey => ({
+      typeKey,
+      cats: Object.keys(tree[typeKey]).sort().map(cat => ({
+        cat,
+        subs: Object.keys(tree[typeKey][cat]).sort().map(sub => ({ sub, items: tree[typeKey][cat][sub] })),
+      })),
+    }));
+  }, [filteredAlert]);
+
+  const grouped = useMemo(() => {
+    const isShop = c => shopCats.includes(c);
+    const q = normalize(searchText.trim());
+    const filtered = products.filter(p => {
+      const cat = p.category || "未分類";
+      if ((view === "hanbai" ? !isShop(cat) : isShop(cat))) return false;
+      if (!q) return true;
+      return normalize(p.name).includes(q) || normalize(p.productCode||"").includes(q) || normalize(p.subCategory||"").includes(q);
+    });
+    const map = {};
+    filtered.forEach(p => {
+      const cat = p.category || "未分類"; const sub = (p.subCategory && p.subCategory !== "一般") ? p.subCategory : "未分類";
+      if (!map[cat]) map[cat] = {};
+      if (!map[cat][sub]) map[cat][sub] = [];
+      map[cat][sub].push(p);
+    });
+    return map;
+  }, [products, view, shopCats, searchText]);
+
+  const existingCats = useMemo(() => {
+    const isShop = c => shopCats.includes(c);
+    const set = [];
+    products.forEach(p => {
+      const cat = p.category || "未分類";
+      if ((view === "hanbai" ? isShop(cat) : !isShop(cat)) && !set.includes(cat)) set.push(cat);
+    });
+    return set;
+  }, [products, view, shopCats]);
+  // 業務⇔店販の切り替え用：現在のタブと逆側に分類されている既存カテゴリ一覧
+  const otherCats = useMemo(() => {
+    const isShop = c => shopCats.includes(c);
+    const set = [];
+    products.forEach(p => {
+      const cat = p.category || "未分類";
+      if ((view === "hanbai" ? !isShop(cat) : isShop(cat)) && !set.includes(cat)) set.push(cat);
+    });
+    return set;
+  }, [products, view, shopCats]);
+  const existingSubs = useMemo(() => {
+    const set = [];
+    products.forEach(p => { if ((p.category||"未分類") === form.category && p.subCategory && !set.includes(p.subCategory)) set.push(p.subCategory); });
+    return set;
+  }, [products, form.category]);
+  const getSubsForCat = (cat) => {
+    const set = [];
+    products.forEach(p => { if ((p.category||"未分類") === cat && p.subCategory && !set.includes(p.subCategory)) set.push(p.subCategory); });
+    return set;
+  };
+
+  // ── 店販タブで新カテゴリを作った場合、shopCategoryListにも追加（read-modify-write） ──
+  const ensureShopCategory = async (cat) => {
+    if (view !== "hanbai" || !cat) return;
+    const res = await fetch(SUPABASE_URL + "/rest/v1/settings?select=value&key=eq.shopCategoryList", { headers: HDRS });
+    if (!res.ok) throw new Error();
+    const rows = await res.json();
+    let list = [], exists = false;
+    if (rows.length) { exists = true; try { list = JSON.parse(rows[0].value)||[]; } catch(e) {} }
+    if (list.includes(cat)) { setShopCats(list); return; }
+    const next = [...list, cat];
+    const body = JSON.stringify({ value: JSON.stringify(next) });
+    if (exists) await fetch(SUPABASE_URL + "/rest/v1/settings?key=eq.shopCategoryList", { method:"PATCH", headers:HDRS, body });
+    else await fetch(SUPABASE_URL + "/rest/v1/settings", { method:"POST", headers:HDRS, body: JSON.stringify({ key:"shopCategoryList", value: JSON.stringify(next) }) });
+    setShopCats(next);
+  };
+
+  // ── 追加・編集・削除・在庫増減 ──
+  const openAdd = () => { setForm(emptyForm); setModal({ mode:"add" }); };
+  const openEdit = (p) => { setForm({ name:p.name, code:p.productCode||"", category:p.category||"", subCategory:p.subCategory||"", price:String(p.price||0), cost:String(p.cost||0), stock:String(p.stock||0), minStock:String(p.minStock||3), isPublic:p.isPublic||false }); setModal({ mode:"edit", id:p.id }); };
+
+  const saveProduct = async () => {
+    if (!form.name.trim()) return notify("商品名を入力してください","error");
+    if (!form.category.trim()) return notify("カテゴリを入力してください","error");
+    const body = {
+      name: form.name.trim(),
+      product_code: (form.code||"").trim() || null,
+      category: form.category.trim(),
+      sub_category: (form.subCategory||"").trim() || null,
+      price: parseInt(form.price)||0,
+      cost: parseInt(form.cost)||0,
+      stock: parseInt(form.stock)||0,
+      min_stock: parseInt(form.minStock)||3,
+      is_public: form.isPublic||false,
+    };
+    setSaving(true);
+    try {
+      await ensureShopCategory(body.category);
+      if (modal.mode === "add") {
+        const res = await fetch(SUPABASE_URL + "/rest/v1/products", { method:"POST", headers:HDRS,
+          body: JSON.stringify({ ...body, placeholder:false, photos:[], description:null, sort_order: Date.now() }) });
+        if (!res.ok) throw new Error(await res.text());
+        const rows = await res.json();
+        if (rows.length) setProducts(p => [...p, fromDb(rows[0])]);
+        notify("追加しました ✓");
+      } else {
+        const res = await fetch(SUPABASE_URL + "/rest/v1/products?id=eq." + modal.id, { method:"PATCH", headers:HDRS, body: JSON.stringify(body) });
+        if (!res.ok) throw new Error(await res.text());
+        setProducts(p => p.map(x => x.id===modal.id ? { ...x, name:body.name, productCode:body.product_code||"", category:body.category, subCategory:body.sub_category||"", price:body.price, cost:body.cost, stock:body.stock, minStock:body.min_stock } : x));
+        notify("更新しました ✓");
+      }
+      setModal(null);
+    } catch(e) { notify("保存に失敗しました","error"); }
+    setSaving(false);
+  };
+
+  const deleteProduct = async (p) => {
+    if (!window.confirm(`「${p.name}」を削除しますか？`)) return;
+    setSaving(true);
+    try {
+      const res = await fetch(SUPABASE_URL + "/rest/v1/products?id=eq." + p.id, { method:"DELETE", headers:HDRS });
+      if (!res.ok) throw new Error();
+      setProducts(prev => prev.filter(x => x.id !== p.id));
+      notify("削除しました");
+    } catch(e) { notify("削除に失敗しました","error"); }
+    setSaving(false);
+  };
+
+  const logStockMovement = async (p, delta) => {
+    if (!delta) return;
+    try {
+      const row = { product_id: p.id, product_name: p.name, category: p.category || null, sub_category: (p.subCategory && p.subCategory !== "一般") ? p.subCategory : "未分類", delta };
+      if (recordDate) row.created_at = recordDate + "T12:00:00+09:00"; // 記録日が指定されていればその日付で記録(未指定=今日)
+      await fetch(SUPABASE_URL + "/rest/v1/stock_movements", {
+        method: "POST", headers: HDRS,
+        body: JSON.stringify([row]),
+      });
+    } catch (e) { /* 履歴の記録に失敗しても在庫数自体の更新は成功させたいので握りつぶす */ }
+  };
+
+  const changeStock = async (p, delta) => {
+    const ns = Math.max(0, (p.stock||0) + delta);
+    setProducts(prev => prev.map(x => x.id===p.id ? { ...x, stock: ns } : x));
+    try {
+      const res = await fetch(SUPABASE_URL + "/rest/v1/products?id=eq." + p.id, { method:"PATCH", headers:HDRS, body: JSON.stringify({ stock: ns }) });
+      if (!res.ok) throw new Error();
+      logStockMovement(p, delta);
+    } catch(e) { notify("保存に失敗しました","error"); }
+  };
+
+  // ── 店販→業務 卸し ──
+  const [transferModal, setTransferModal] = useState(null); // { source, qty, targetId, targetSearch }
+  const [transferSaving, setTransferSaving] = useState(false);
+  const doTransfer = async () => {
+    const { source, qty, targetId } = transferModal;
+    const q = Number(qty);
+    if (!q || q <= 0) return notify("数量を入力してください","error");
+    if (q > (source.stock||0)) return notify("店販側の在庫数を超えています","error");
+    const target = products.find(x => x.id === targetId);
+    if (!target) return notify("卸し先の業務商品を選択してください","error");
+    setTransferSaving(true);
+    try {
+      const newSourceStock = (source.stock||0) - q;
+      const newTargetStock = (target.stock||0) + q;
+      const [r1, r2] = await Promise.all([
+        fetch(SUPABASE_URL + "/rest/v1/products?id=eq." + source.id, { method:"PATCH", headers:HDRS, body: JSON.stringify({ stock: newSourceStock }) }),
+        fetch(SUPABASE_URL + "/rest/v1/products?id=eq." + target.id, { method:"PATCH", headers:HDRS, body: JSON.stringify({ stock: newTargetStock }) }),
+      ]);
+      if (!r1.ok || !r2.ok) throw new Error();
+      setProducts(prev => prev.map(x => x.id===source.id ? {...x, stock:newSourceStock} : x.id===target.id ? {...x, stock:newTargetStock} : x));
+      await Promise.all([ logStockMovement(source, -q), logStockMovement(target, q) ]);
+      notify(`${source.name} を ${q}個、${target.name}(業務)に卸しました ✓`);
+      setTransferModal(null);
+    } catch (e) { notify("卸しの保存に失敗しました","error"); }
+    setTransferSaving(false);
+  };
+
+  const stockColor = p => (p.stock||0) < (p.minStock||3) ? C.red : (p.stock||0) < (p.minStock||3)*2 ? C.orange : C.green;
+
+  const toggleGroupSelect = (items) => {
+    const ids = items.filter(p => !p.placeholder).map(p => p.id);
+    setSelectedIds(prev => {
+      const n = new Set(prev);
+      const allIn = ids.length > 0 && ids.every(id => n.has(id));
+      ids.forEach(id => allIn ? n.delete(id) : n.add(id));
+      return n;
+    });
+  };
+  const groupAllSelected = (items) => {
+    const ids = items.filter(p => !p.placeholder).map(p => p.id);
+    return ids.length > 0 && ids.every(id => selectedIds.has(id));
+  };
+  const toggleSelect = (id) => setSelectedIds(prev => {
+    const n = new Set(prev);
+    if (n.has(id)) n.delete(id); else n.add(id);
+    return n;
+  });
+  const exitSelectMode = () => { setSelectMode(false); setSelectedIds(new Set()); };
+
+  const applyBulkEdit = async (fields) => {
+    // fields: { category?, subCategory?, price?, cost?, minStock? } チェックされた項目のみ含む
+    if (Object.keys(fields).length === 0) return notify("変更する項目を選んでください","error");
+    const ids = [...selectedIds];
+    if (ids.length === 0) return;
+    const body = {};
+    if ("category" in fields) body.category = fields.category.trim();
+    if ("subCategory" in fields) body.sub_category = fields.subCategory.trim() || null;
+    if ("price" in fields) body.price = parseInt(fields.price)||0;
+    if ("cost" in fields) body.cost = parseInt(fields.cost)||0;
+    if ("minStock" in fields) body.min_stock = parseInt(fields.minStock)||3;
+    setSaving(true);
+    try {
+      if (body.category) await ensureShopCategory(body.category);
+      const res = await fetch(SUPABASE_URL + "/rest/v1/products?id=in.(" + ids.join(",") + ")", { method:"PATCH", headers:HDRS, body: JSON.stringify(body) });
+      if (!res.ok) throw new Error(await res.text());
+      setProducts(prev => prev.map(p => {
+        if (!selectedIds.has(p.id)) return p;
+        return {
+          ...p,
+          ...(body.category !== undefined ? { category: body.category } : {}),
+          ...(body.sub_category !== undefined ? { subCategory: body.sub_category||"" } : {}),
+          ...(body.price !== undefined ? { price: body.price } : {}),
+          ...(body.cost !== undefined ? { cost: body.cost } : {}),
+          ...(body.min_stock !== undefined ? { minStock: body.min_stock } : {}),
+        };
+      }));
+      notify(ids.length + "品を更新しました ✓");
+      setBulkEditModal(null); exitSelectMode();
+    } catch(e) { notify("保存に失敗しました","error"); }
+    setSaving(false);
+  };
+
+  const bulkRegister = async (lines, common) => {
+    if (!lines.length) return notify("登録する行を選んでください","error");
+    if (!common.category.trim()) return notify("カテゴリを入力してください","error");
+    setSaving(true);
+    try {
+      await ensureShopCategory(common.category.trim());
+      const rows = lines.map((ln, i) => {
+        const cm = ln.match(/\d{4,7}/);
+        return {
+          name: ln.replace(/\d{4,7}/, "").replace(/\s+/g," ").trim() || ln,
+          product_code: cm ? cm[0] : null,
+          category: common.category.trim(),
+          sub_category: common.subCategory.trim() || null,
+          price: parseInt(common.price)||0,
+          cost: parseInt(common.cost)||0,
+          stock: 0,
+          min_stock: parseInt(common.minStock)||3,
+          placeholder: false, photos: [], is_public: false, description: null,
+          sort_order: Date.now() + i,
+        };
+      });
+      const res = await fetch(SUPABASE_URL + "/rest/v1/products", { method:"POST", headers:HDRS, body: JSON.stringify(rows) });
+      if (!res.ok) throw new Error(await res.text());
+      const inserted = await res.json();
+      setProducts(prev => [...prev, ...inserted.map(fromDb)]);
+      notify(inserted.length + "品を登録しました ✓");
+      return true;
+    } catch(e) { notify("登録に失敗しました","error"); return false; }
+    finally { setSaving(false); }
+  };
+
+  // ── ロック画面 ──
+  if (!authed) {
+    return (
+      <div style={{ minHeight:"100vh", display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", padding:24 }}>
+        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke={C.accent} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ marginBottom:16 }}>
+          <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+        </svg>
+        <div style={{ fontWeight:800, fontSize:18, marginBottom:4, color:C.text }}>在庫管理</div>
+        <div style={{ fontSize:13, color:C.sub, marginBottom:20 }}>パスコードを入力してください</div>
+        <input type="tel" inputMode="numeric" maxLength={4} value={pinInput} autoFocus disabled={checking}
+          onChange={e => {
+            const v = e.target.value.replace(/[^0-9]/g,"").slice(0,4);
+            setPinInput(v); setPinError("");
+            if (v.length === 4) tryUnlock(v);
+          }}
+          style={{ width:160, textAlign:"center", fontSize:28, letterSpacing:12, padding:"12px 0", border:"1.5px solid "+(pinError?C.red:C.border), borderRadius:12, background:checking?"#f5f2ec":"#fff", outline:"none" }} />
+        {checking && <div style={{ fontSize:13, color:C.sub, marginTop:12 }}>確認中...</div>}
+        {!checking && pinError && <div style={{ fontSize:13, color:C.red, marginTop:12, textAlign:"center", padding:"0 20px" }}>{pinError}</div>}
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ minHeight:"100vh", paddingBottom:90 }}>
+      {/* ヘッダー */}
+      <div style={{ position:"sticky", top:0, zIndex:100, background:C.bg, padding:"14px 16px 10px", borderBottom:"1px solid "+C.border }}>
+        <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:10 }}>
+          <div style={{ fontWeight:800, fontSize:17, color:C.text }}>在庫管理 <span style={{ fontSize:10, fontWeight:400, color:C.sub }}>{STOCK_VERSION}</span></div>
+          <div style={{ display:"flex", gap:8 }}>
+            <button onClick={() => { setLoading(true); reload(); }} style={{ background:"none", border:"1px solid "+C.border, borderRadius:10, padding:"6px 10px", cursor:"pointer" }}>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke={C.sub} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+            <button onClick={lock} style={{ background:"none", border:"1px solid "+C.border, borderRadius:10, padding:"6px 10px", cursor:"pointer" }}>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke={C.sub} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            </button>
+          </div>
+        </div>
+        <div style={{ display:"flex", gap:6 }}>
+          {[["gyomu","業務"],["hanbai","店販"],["history","入出庫履歴"],["alert","アラート"],["stocktake","棚卸"]].map(([k,l]) => (
+            <button key={k} onClick={() => setView(k)}
+              style={{ flex:1, padding:"9px 0", borderRadius:20, border:"1.5px solid "+(view===k?C.accent:C.border), background:view===k?C.accent:"#fff", color:view===k?"#fff":C.text, fontWeight:700, fontSize:12, cursor:"pointer", position:"relative" }}>
+              {l}
+              {k==="alert" && lowStockAlert.length > 0 && (
+                <span style={{ position:"absolute", top:-6, right:-4, background:C.red, color:"#fff", fontSize:10, fontWeight:800, borderRadius:10, minWidth:16, height:16, padding:"0 4px", display:"flex", alignItems:"center", justifyContent:"center" }}>{lowStockAlert.length}</span>
+              )}
+            </button>
+          ))}
+        </div>
+        {view !== "history" && view !== "alert" && view !== "stocktake" && (
+          <div style={{ position:"relative", marginTop:10 }}>
+            <input value={searchText} onChange={e => setSearchText(e.target.value)} placeholder="商品名・商品コードで検索"
+              style={{ width:"100%", boxSizing:"border-box", padding:"10px 68px 10px 14px", borderRadius:12, border:"1px solid "+C.border, fontSize:14, background:"#fff", outline:"none" }} />
+            {voiceSearch.supported && (
+              <button onClick={voiceSearch.toggle} disabled={voiceSearch.starting}
+                style={{ position:"absolute", right: searchText ? 38 : 6, top:"50%", transform:"translateY(-50%)", width:26, height:26, borderRadius:"50%", border:"none", background:voiceSearch.listening?C.red:voiceSearch.starting?C.orange:C.bg, display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer" }}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke={(voiceSearch.listening||voiceSearch.starting)?"#fff":C.sub} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+              </button>
+            )}
+            {searchText && (
+              <button onClick={() => setSearchText("")}
+                style={{ position:"absolute", right:6, top:"50%", transform:"translateY(-50%)", width:26, height:26, borderRadius:"50%", border:"none", background:C.bg, color:C.sub, fontSize:14, fontWeight:700, cursor:"pointer" }}>×</button>
+            )}
+          </div>
+        )}
+        <div style={{ display:"flex", justifyContent:"flex-end", gap:14, marginTop:8 }}>
+          {view !== "history" && view !== "alert" && view !== "stocktake" && (
+            <div style={{ display:"flex", alignItems:"center", gap:6, marginRight:"auto" }}>
+              <span style={{ fontSize:12, color:C.sub, fontWeight:700 }}>記録日</span>
+              <input type="date" value={recordDate} onChange={e => setRecordDate(e.target.value)}
+                style={{ border:"1px solid "+C.border, borderRadius:8, padding:"4px 8px", fontSize:12, background:"#fff", color:C.text }} />
+              {recordDate
+                ? <button onClick={() => setRecordDate("")} style={{ background:"none", border:"none", color:C.red, fontSize:11, fontWeight:700, cursor:"pointer" }}>解除</button>
+                : <span style={{ fontSize:10.5, color:C.sub }}>未選択=今日</span>}
+            </div>
+          )}
+          {selectMode && (
+            <button onClick={() => {
+              const allIds = Object.values(grouped).flatMap(subs => Object.values(subs).flat()).filter(p => !p.placeholder).map(p => p.id);
+              setSelectedIds(prev => prev.size >= allIds.length && allIds.length > 0 ? new Set() : new Set(allIds));
+            }}
+              style={{ background:"none", border:"none", color:C.accent, fontSize:13, fontWeight:700, cursor:"pointer", padding:"4px 2px" }}>
+              {(() => { const total = Object.values(grouped).flatMap(subs => Object.values(subs).flat()).filter(p => !p.placeholder).length; return selectedIds.size >= total && total > 0 ? "全解除" : "全選択"; })()}
+            </button>
+          )}
+          {view !== "alert" && view !== "stocktake" && (
+          <button onClick={() => selectMode ? exitSelectMode() : setSelectMode(true)}
+            style={{ background:"none", border:"none", color:selectMode?C.red:C.accent, fontSize:13, fontWeight:700, cursor:"pointer", padding:"4px 2px" }}>
+            {selectMode ? "選択をやめる" : "商品を選択して一括編集"}
+          </button>
+          )}
+        </div>
+      </div>
+
+      <div style={{ padding:16 }}>
+        {loading && <div style={{ textAlign:"center", color:C.sub, fontSize:14, padding:"40px 0" }}>読み込み中...</div>}
+        {!loading && loadError && (
+          <div style={{ ...css.card, textAlign:"center" }}>
+            <div style={{ fontSize:14, color:C.red, marginBottom:10 }}>データの読み込みに失敗しました</div>
+            <button onClick={() => { setLoading(true); reload(); }} style={{ padding:"8px 14px", borderRadius:10, border:"1px solid "+C.border, background:"#fff", cursor:"pointer", fontWeight:700, fontSize:14 }}>再読み込み</button>
+          </div>
+        )}
+
+        {view === "history" && (
+          <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", gap:6, marginTop:10, marginBottom:14 }}>
+            <button onClick={() => { setHistoryMonthOffset(o => o-1); setHistoryFilter("all"); }}
+              style={{ background:C.bg, border:"1px solid "+C.border, borderRadius:8, padding:"5px 12px", fontWeight:700, cursor:"pointer", fontSize:13, color:C.text }}>＜前月</button>
+            <button onClick={() => { setHistoryMonthOffset(0); setHistoryFilter("all"); }}
+              style={{ background:"#E8DCC3", border:"none", borderRadius:8, padding:"5px 12px", fontWeight:700, cursor:"pointer", fontSize:12, color:"#2a2218" }}>今月</button>
+            <div style={{ fontWeight:800, fontSize:15, color:C.text, flex:1, textAlign:"center" }}>{historyMonthLabel}</div>
+            <button onClick={() => { setHistoryMonthOffset(o => o+1); setHistoryFilter("all"); }}
+              style={{ background:C.bg, border:"1px solid "+C.border, borderRadius:8, padding:"5px 12px", fontWeight:700, cursor:"pointer", fontSize:13, color:C.text }}>次月＞</button>
+          </div>
+        )}
+
+        {!loading && !loadError && view === "history" && (
+          movLoading ? (
+            <div style={{ textAlign:"center", color:C.sub, fontSize:14, padding:"40px 0" }}>読み込み中...</div>
+          ) : !monthlyMovements.hasData ? (
+            <div style={{ textAlign:"center", color:C.sub, fontSize:13, padding:"30px 0", lineHeight:1.7 }}>{historyMonthLabel}の履歴はありません。<br/>「＋」での増減や、納品書読み取りでの入出庫を行うと、ここに記録が表示されます。</div>
+          ) : (
+            <React.Fragment>
+              <div style={{ ...css.card, marginBottom:12, display:"flex", gap:10 }}>
+                <div onClick={() => setHistoryFilter(f => f === "in" ? "all" : "in")}
+                  style={{ flex:1, background:"#eefaf3", borderRadius:10, padding:"8px 12px", cursor:"pointer", border:"2px solid "+(historyFilter==="in"?"#2a8a5f":"transparent") }}>
+                  <div style={{ fontSize:11, color:"#2a8a5f" }}>入庫合計(全体){historyFilter==="in" && " ✓表示中"}</div>
+                  <div style={{ fontSize:18, fontWeight:800, color:"#2a8a5f" }}>{monthlyMovements.grand.inQty}点</div>
+                  <div style={{ fontSize:12, fontWeight:700, color:"#2a8a5f" }}>{yen(monthlyMovements.grand.inAmount)}</div>
+                </div>
+                <div onClick={() => setHistoryFilter(f => f === "out" ? "all" : "out")}
+                  style={{ flex:1, background:"#fff3f0", borderRadius:10, padding:"8px 12px", cursor:"pointer", border:"2px solid "+(historyFilter==="out"?"#b3413a":"transparent") }}>
+                  <div style={{ fontSize:11, color:"#b3413a" }}>出庫合計(全体・使用){historyFilter==="out" && " ✓表示中"}</div>
+                  <div style={{ fontSize:18, fontWeight:800, color:"#b3413a" }}>{monthlyMovements.grand.outQty}点</div>
+                  <div style={{ fontSize:12, fontWeight:700, color:"#b3413a" }}>{yen(monthlyMovements.grand.outAmount)}</div>
+                </div>
+              </div>
+              {historyFilter !== "all" && (
+                <div onClick={() => setHistoryFilter("all")} style={{ textAlign:"center", fontSize:12, color:C.accent, fontWeight:700, cursor:"pointer", marginTop:-6, marginBottom:12 }}>両方表示に戻す ×</div>
+              )}
+
+              {monthlyMovements.typeList.filter(t => historyFilter==="all" || (historyFilter==="in"?t.inQty:t.outQty) > 0).map(t => (
+                <div key={t.typeKey} style={{ ...css.card, marginBottom:12 }}>
+                  <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:10 }}>
+                    <div style={{ fontWeight:800, fontSize:15, color:C.accent }}>{t.typeKey}</div>
+                    <div style={{ fontSize:11.5, color:C.sub }}>入庫 {yen(t.inAmount)} / 出庫 {yen(t.outAmount)}</div>
+                  </div>
+                  {t.catList.filter(c => historyFilter==="all" || (historyFilter==="in"?c.inQty:c.outQty) > 0).map(c => (
+                    <div key={c.cat} style={{ marginBottom:10, paddingLeft:2 }}>
+                      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", padding:"6px 8px", background:C.bg, borderRadius:8, marginBottom:4 }}>
+                        <div style={{ fontSize:13, fontWeight:700, color:C.text }}>{c.cat}</div>
+                        <div style={{ fontSize:11, color:C.sub }}>入 {yen(c.inAmount)} / 出 {yen(c.outAmount)}</div>
+                      </div>
+                      {c.subList.filter(s => historyFilter==="all" || (historyFilter==="in"?s.inQty:s.outQty) > 0).map(s => (
+                        <div key={s.sub} style={{ marginBottom:6, paddingLeft:10 }}>
+                          <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:2 }}>
+                            <div style={{ fontSize:12, fontWeight:700, color:C.sub }}>{s.sub}</div>
+                            <div style={{ fontSize:10.5, color:C.sub }}>入 {yen(s.inAmount)} / 出 {yen(s.outAmount)}</div>
+                          </div>
+                          {s.entries.filter(([, entry]) => (historyFilter!=="out" && entry.in) || (historyFilter!=="in" && entry.out)).map(([name, entry]) => (
+                            <div key={name}>
+                              {historyFilter !== "out" && entry.in && (
+                                <div style={{ display:"flex", alignItems:"center", gap:8, fontSize:12.5, padding:"3px 0" }}>
+                                  <span style={{ flex:1, minWidth:0 }}>{name}{entry.in.amount > 0 && <span style={{ color:C.sub, fontSize:10.5 }}> ({yen(entry.in.amount)})</span>}</span>
+                                  <button onClick={() => adjustMovement("in", entry.in, -1)} style={{ width:24, height:24, borderRadius:6, border:"1px solid "+C.border, background:"#fff", color:C.text, fontSize:13, fontWeight:700, cursor:"pointer", flexShrink:0 }}>−</button>
+                                  <span style={{ fontWeight:700, width:28, textAlign:"center", flexShrink:0, color:"#2a8a5f" }}>+{entry.in.qty}</span>
+                                  <button onClick={() => adjustMovement("in", entry.in, 1)} style={{ width:24, height:24, borderRadius:6, border:"1px solid "+C.border, background:"#fff", color:C.text, fontSize:13, fontWeight:700, cursor:"pointer", flexShrink:0 }}>＋</button>
+                                </div>
+                              )}
+                              {historyFilter !== "in" && entry.out && (
+                                <div style={{ display:"flex", alignItems:"center", gap:8, fontSize:12.5, padding:"3px 0" }}>
+                                  <span style={{ flex:1, minWidth:0 }}>{name}{entry.out.amount > 0 && <span style={{ color:C.sub, fontSize:10.5 }}> ({yen(entry.out.amount)})</span>}</span>
+                                  <button onClick={() => adjustMovement("out", entry.out, -1)} style={{ width:24, height:24, borderRadius:6, border:"1px solid "+C.border, background:"#fff", color:C.text, fontSize:13, fontWeight:700, cursor:"pointer", flexShrink:0 }}>−</button>
+                                  <span style={{ fontWeight:700, width:28, textAlign:"center", flexShrink:0, color:"#b3413a" }}>-{entry.out.qty}</span>
+                                  <button onClick={() => adjustMovement("out", entry.out, 1)} style={{ width:24, height:24, borderRadius:6, border:"1px solid "+C.border, background:"#fff", color:C.text, fontSize:13, fontWeight:700, cursor:"pointer", flexShrink:0 }}>＋</button>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </React.Fragment>
+          )
+        )}
+
+        {view === "alert" && (
+          <React.Fragment>
+            {lowStockAlert.length === 0 ? (
+              <div style={{ textAlign:"center", color:C.sub, fontSize:13, padding:"30px 0", lineHeight:1.7 }}>要発注の商品はありません。<br/>在庫数が最小在庫以下になると、ここに表示されます。</div>
+            ) : (
+              <React.Fragment>
+                <div style={{ ...css.card, marginBottom:12 }}>
+                  <div style={{ fontSize:12, fontWeight:700, color:C.sub, marginBottom:8 }}>絞り込み</div>
+                  <div style={{ display:"flex", gap:8, marginBottom:10 }}>
+                    {["業務","店販"].map(t => (
+                      <label key={t} onClick={() => toggleExcluded(setAlertExcludedTypes, t)}
+                        style={{ display:"flex", alignItems:"center", gap:6, padding:"6px 12px", borderRadius:20, border:"1.5px solid "+(alertExcludedTypes.has(t)?C.border:C.accent), background:alertExcludedTypes.has(t)?"#fff":"#f5ede0", cursor:"pointer" }}>
+                        <div style={{ width:16, height:16, borderRadius:4, border:"2px solid "+(alertExcludedTypes.has(t)?C.border:C.accent), background:alertExcludedTypes.has(t)?"#fff":C.accent, display:"flex", alignItems:"center", justifyContent:"center" }}>
+                          {!alertExcludedTypes.has(t) && <span style={{ color:"#fff", fontSize:10, fontWeight:800 }}>✓</span>}
+                        </div>
+                        <span style={{ fontSize:12.5, fontWeight:700, color:C.text }}>{t}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <div style={{ display:"flex", flexWrap:"wrap", gap:6, marginBottom:alertSubOptions.length ? 10 : 0 }}>
+                    {alertCatOptions.map(cat => (
+                      <label key={cat} onClick={() => toggleExcluded(setAlertExcludedCats, cat)}
+                        style={{ display:"flex", alignItems:"center", gap:5, padding:"4px 10px", borderRadius:14, border:"1px solid "+(alertExcludedCats.has(cat)?C.border:C.accent), background:alertExcludedCats.has(cat)?"#fff":"#f5ede0", cursor:"pointer" }}>
+                        <div style={{ width:13, height:13, borderRadius:3, border:"1.5px solid "+(alertExcludedCats.has(cat)?C.border:C.accent), background:alertExcludedCats.has(cat)?"#fff":C.accent, display:"flex", alignItems:"center", justifyContent:"center" }}>
+                          {!alertExcludedCats.has(cat) && <span style={{ color:"#fff", fontSize:8, fontWeight:800 }}>✓</span>}
+                        </div>
+                        <span style={{ fontSize:11.5, color:C.text }}>{cat}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <div style={{ display:"flex", flexWrap:"wrap", gap:6 }}>
+                    {alertSubOptions.map(sub => (
+                      <label key={sub} onClick={() => toggleExcluded(setAlertExcludedSubs, sub)}
+                        style={{ display:"flex", alignItems:"center", gap:5, padding:"4px 10px", borderRadius:14, border:"1px solid "+(alertExcludedSubs.has(sub)?C.border:"#9a7c50"), background:alertExcludedSubs.has(sub)?"#fff":"#efe6d6", cursor:"pointer" }}>
+                        <div style={{ width:13, height:13, borderRadius:3, border:"1.5px solid "+(alertExcludedSubs.has(sub)?C.border:"#9a7c50"), background:alertExcludedSubs.has(sub)?"#fff":"#9a7c50", display:"flex", alignItems:"center", justifyContent:"center" }}>
+                          {!alertExcludedSubs.has(sub) && <span style={{ color:"#fff", fontSize:8, fontWeight:800 }}>✓</span>}
+                        </div>
+                        <span style={{ fontSize:11.5, color:C.text }}>{sub}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+
+                {filteredAlert.length === 0 ? (
+                  <div style={{ textAlign:"center", color:C.sub, fontSize:13, padding:"20px 0" }}>この絞り込み条件に一致する商品はありません</div>
+                ) : alertTree.map(t => (
+                  <div key={t.typeKey} style={{ ...css.card, marginBottom:12 }}>
+                    <div style={{ fontWeight:800, fontSize:15, color:C.accent, marginBottom:10 }}>{t.typeKey}</div>
+                    {t.cats.map(c => (
+                      <div key={c.cat} style={{ marginBottom:10 }}>
+                        <div style={{ fontSize:13, fontWeight:700, color:C.text, background:C.bg, borderRadius:8, padding:"6px 8px", marginBottom:4 }}>{c.cat}</div>
+                        {c.subs.map(s => (
+                          <div key={s.sub} style={{ marginBottom:6, paddingLeft:10 }}>
+                            <div style={{ fontSize:12, fontWeight:700, color:C.sub, marginBottom:2 }}>{s.sub}</div>
+                            {s.items.map(p => (
+                              <div key={p.id} onClick={() => openEdit(p)}
+                                style={{ display:"flex", justifyContent:"space-between", alignItems:"center", padding:"6px 0", cursor:"pointer" }}>
+                                <span style={{ fontSize:12.5, color:C.text }}>{p.name}</span>
+                                <span style={{ fontSize:12, fontWeight:700, color:(p.stock||0)===0?C.red:C.orange, flexShrink:0, marginLeft:8 }}>在庫{p.stock||0} / 最小{p.minStock||0}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </React.Fragment>
+            )}
+          </React.Fragment>
+        )}
+
+                {view === "stocktake" && (
+          <div>
+            <div style={{ display:"flex", gap:6, marginBottom:12 }}>
+              {[["take","棚卸"],["order","発注リスト"]].map(([k,l]) => (
+                <button key={k} onClick={() => setStMode(k)}
+                  style={{ flex:1, padding:"8px 0", borderRadius:10, border:"1.5px solid "+(stMode===k?C.accent:C.border), background:stMode===k?C.accent:"#fff", color:stMode===k?"#fff":C.text, fontWeight:700, fontSize:13, cursor:"pointer" }}>{l}{k==="order" && stOrderList.length>0 ? "（"+stOrderList.length+"件）" : ""}</button>
+              ))}
+            </div>
+            {stResult && <div style={{ ...css.card, fontSize:13, lineHeight:1.7 }}>{stResult}</div>}
+            {stMode === "take" && (
+              <div>
+                <div style={{ fontSize:12, color:C.sub, lineHeight:1.7, marginBottom:10 }}>
+                  在庫数は「未開封」の数です（開封した時点で減らす運用）。未開封と使いかけを分けて数えてください。使いかけは金額計算で0.5本として数えます。入力は自動で下書き保存されるので、途中まで数えて後から続きもできます。
+                </div>
+                {!stLoaded && <div style={{ textAlign:"center", color:C.sub, fontSize:13, padding:"20px 0" }}>前回の棚卸データを読み込み中...</div>}
+                {stSections.map(([key, items]) => {
+                  const tItems = items.filter(p => stEdits[p.id]).map(p => ({ p, u: stEdits[p.id].u, o: stEdits[p.id].o }));
+                  const open = stOpen === key;
+                  const diffRows = tItems.filter(x => x.u !== (x.p.stock || 0));
+                  const bigRows = tItems.filter(x => { const d = Math.abs(x.u - (x.p.stock || 0)); return d >= 3 || ((x.p.stock || 0) > 0 && d > 0 && d >= (x.p.stock || 0) * 0.5); });
+                  const noCost = tItems.filter(x => !x.p.cost).length;
+                  const secDiffCost = Math.round(tItems.reduce((s, x) => { const eff = x.u + x.o * 0.5; const b = x.p.stock || 0; return s + (b > eff ? (b - eff) * (x.p.cost || 0) : 0); }, 0));
+                  const secVal = Math.round(tItems.reduce((s, x) => s + (x.u + x.o * 0.5) * (x.p.cost || 0), 0));
+                  return (
+                    <div key={key} style={{ ...css.card, padding:12 }}>
+                      <div onClick={() => setStOpen(open ? "" : key)} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", cursor:"pointer" }}>
+                        <div style={{ fontWeight:800, fontSize:14 }}>{key}</div>
+                        <div style={{ fontSize:12, color:C.sub, flexShrink:0 }}>{tItems.length}/{items.length}件 確認済 {open ? "▲" : "▼"}</div>
+                      </div>
+                      {open && (
+                        <div style={{ marginTop:8 }}>
+                          {items.map(p => {
+                            const ed = stEdits[p.id];
+                            const cur = ed || { u: Math.max(0, p.stock || 0), o: (stLatest[p.id] ? (stLatest[p.id].o || 0) : 0) };
+                            const lat = stLatest[p.id];
+                            const diff = cur.u - (p.stock || 0);
+                            const stale = ed && ed.stockAtEdit !== (p.stock || 0);
+                            return (
+                              <div key={p.id} style={{ padding:"8px 0", borderBottom:"1px dashed "+C.border, opacity: ed ? 1 : 0.72 }}>
+                                <div style={{ display:"flex", justifyContent:"space-between", gap:8 }}>
+                                  <div style={{ fontWeight:700, fontSize:13.5, minWidth:0 }}>{p.name}</div>
+                                  <div style={{ fontSize:12, fontWeight:800, flexShrink:0, color: diff < 0 ? C.red : diff > 0 ? "#2471a3" : C.sub }}>{diff === 0 ? "±0" : (diff > 0 ? "+" : "") + diff}</div>
+                                </div>
+                                <div style={{ fontSize:11, color:C.sub, marginTop:1, lineHeight:1.6 }}>
+                                  帳簿（未開封）{p.stock || 0}本・原価{yen(p.cost)}・最小{p.minStock}本
+                                  {lat ? <span>・前回 未開封{lat.u}／使いかけ{lat.o}（{String(lat.at || "").slice(0, 10)}）</span> : null}
+                                  {stale ? <span style={{ color:C.orange, fontWeight:700 }}>・帳簿が変わっています（要再確認）</span> : null}
+                                </div>
+                                <div style={{ display:"flex", alignItems:"center", gap:5, marginTop:6, flexWrap:"wrap" }}>
+                                  <span style={{ fontSize:12 }}>未開封</span>
+                                  <button onClick={() => stSetEdit(p, { u: Math.max(0, cur.u - 1) })} style={stBtn}>−</button>
+                                  <b style={{ minWidth:22, textAlign:"center" }}>{cur.u}</b>
+                                  <button onClick={() => stSetEdit(p, { u: cur.u + 1 })} style={stBtn}>＋</button>
+                                  <span style={{ fontSize:12, marginLeft:8 }}>使いかけ</span>
+                                  <button onClick={() => stSetEdit(p, { o: Math.max(0, cur.o - 1) })} style={stBtn}>−</button>
+                                  <b style={{ minWidth:22, textAlign:"center" }}>{cur.o}</b>
+                                  <button onClick={() => stSetEdit(p, { o: cur.o + 1 })} style={stBtn}>＋</button>
+                                  <button onClick={() => stSetEdit(p, { u: Math.max(0, p.stock || 0), o: 0 })} style={{ marginLeft:"auto", padding:"5px 9px", borderRadius:8, border:"1px solid "+C.border, background:C.bg, fontSize:11.5, fontWeight:700, cursor:"pointer", color:C.text }}>同数にする</button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                          <div style={{ marginTop:12 }}>
+                            {stConfirm === key ? (
+                              <div style={{ background:"#fdf6ec", border:"1px solid "+C.orange, borderRadius:10, padding:11, fontSize:12.5, lineHeight:1.8 }}>
+                                <div>確定する件数：{tItems.length}件（うち在庫数が変わるもの {diffRows.length}件）／未確認：{items.length - tItems.length}件</div>
+                                <div>差異の原価（記録もれ等の消費）：{yen(secDiffCost)}／棚卸の評価額：{yen(secVal)}</div>
+                                {bigRows.length > 0 && <div style={{ color:C.red, fontWeight:700 }}>差が大きい行：{bigRows.map(x => x.p.name + "（" + (x.p.stock || 0) + "→" + x.u + "）").join("、")}</div>}
+                                {noCost > 0 && <div style={{ color:C.sub }}>原価が未設定のものが{noCost}件あります（金額には入りません）</div>}
+                                <div style={{ display:"flex", gap:8, marginTop:9 }}>
+                                  <button disabled={stBusy} onClick={() => stExecute(key, tItems)} style={{ flex:1, padding:"10px 0", borderRadius:9, border:"none", background:stBusy?C.sub:C.accent, color:"#fff", fontWeight:800, fontSize:13.5, cursor:"pointer" }}>{stBusy ? "保存中..." : "この内容で確定する"}</button>
+                                  <button disabled={stBusy} onClick={() => setStConfirm(null)} style={{ padding:"10px 14px", borderRadius:9, border:"1px solid "+C.border, background:"#fff", fontWeight:700, fontSize:13.5, cursor:"pointer", color:C.text }}>やめる</button>
+                                </div>
+                              </div>
+                            ) : (
+                              <button disabled={!tItems.length || stBusy} onClick={() => setStConfirm(key)} style={{ width:"100%", padding:"11px 0", borderRadius:10, border:"none", background:tItems.length?C.accent:C.border, color:"#fff", fontWeight:800, fontSize:14, cursor:"pointer" }}>このセクションを確定（{tItems.length}件）</button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {stLog.length > 0 && (
+                  <div style={{ fontSize:11.5, color:C.sub, lineHeight:1.7, marginTop:4 }}>
+                    直近の確定：{String(stLog[stLog.length - 1].at || "").slice(0, 10)} {stLog[stLog.length - 1].section}（{stLog[stLog.length - 1].changed}件・評価額{yen(stLog[stLog.length - 1].valuation)}）
+                  </div>
+                )}
+              </div>
+            )}
+            {stMode === "order" && (
+              <div>
+                <div style={{ fontSize:12, color:C.sub, lineHeight:1.7, marginBottom:10 }}>
+                  未開封が最小在庫以下になったものを発注先ごとにまとめています。棚卸の後に増減があった行は、現在の在庫から未開封数を推定しています（「推定」表示）。基準は未開封です。
+                </div>
+                {stOrderList.length === 0 && <div style={{ textAlign:"center", color:C.sub, fontSize:13, padding:"24px 0" }}>いま発注が必要なものはありません</div>}
+                {["岡本商会", "ミルボン", "フユヒロ"].map(sup => {
+                  const xs = stOrderList.filter(x => x.supplier === sup);
+                  if (!xs.length) return null;
+                  return (
+                    <div key={sup} style={{ ...css.card, padding:12 }}>
+                      <div style={{ fontWeight:800, fontSize:14, marginBottom:4 }}>{sup}</div>
+                      {xs.map(x => (
+                        <div key={x.p.id} style={{ display:"flex", justifyContent:"space-between", gap:8, padding:"5px 0", borderBottom:"1px dashed "+C.border, fontSize:13 }}>
+                          <div style={{ minWidth:0 }}>{x.p.name}
+                            <div style={{ fontSize:11, color:C.sub }}>帳簿{x.p.stock || 0}・未開封{x.u}{x.est ? "（推定）" : ""}・使いかけ{x.o}・最小{x.p.minStock}</div>
+                          </div>
+                          <div style={{ fontWeight:800, flexShrink:0 }}>×{x.qty}</div>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })}
+                {stOrderList.length > 0 && <button onClick={stCopyOrders} style={{ width:"100%", padding:"11px 0", borderRadius:10, border:"none", background:C.accent, color:"#fff", fontWeight:800, fontSize:14, cursor:"pointer" }}>発注リストをコピー</button>}
+              </div>
+            )}
+          </div>
+        )}
+
+        {!loading && !loadError && view !== "history" && view !== "alert" && view !== "stocktake" && Object.keys(grouped).length === 0 && (
+          <div style={{ textAlign:"center", color:C.sub, fontSize:13, padding:"30px 0" }}>商品がありません。「＋商品を追加」から登録してください</div>
+        )}
+
+        {!loading && !loadError && view !== "history" && view !== "alert" && view !== "stocktake" && Object.entries(grouped).map(([cat, subs]) => {
+          const catOpen = openCats[cat] === true || searchText.trim() !== "";
+          const catTotal = Object.values(subs).flat().filter(p=>!p.placeholder).length;
+          return (
+          <div key={cat} style={css.card}>
+            <div onClick={() => setOpenCats(prev=>({...prev,[cat]:!catOpen}))}
+              style={{ display:"flex", justifyContent:"space-between", alignItems:"center", cursor:"pointer" }}>
+              <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+                {selectMode && (
+                  <div onClick={e => { e.stopPropagation(); toggleGroupSelect(Object.values(subs).flat()); }}
+                    style={{ width:22, height:22, borderRadius:6, border:"2px solid "+(groupAllSelected(Object.values(subs).flat())?C.accent:C.border), background:groupAllSelected(Object.values(subs).flat())?C.accent:"#fff", display:"flex", alignItems:"center", justifyContent:"center", flexShrink:0, cursor:"pointer" }}>
+                    {groupAllSelected(Object.values(subs).flat()) && <span style={{ color:"#fff", fontSize:13, fontWeight:800 }}>✓</span>}
+                  </div>
+                )}
+                <div style={{ fontWeight:800, fontSize:15, color:C.accent }}>{cat}</div>
+              </div>
+              <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+                <span style={{ fontSize:12, color:C.sub }}>{catTotal}品目</span>
+                <span style={{ fontSize:12, color:C.sub }}>{catOpen?"▲":"▼"}</span>
+              </div>
+            </div>
+            {catOpen && Object.entries(subs).map(([sub, items]) => {
+              const realItems = items.filter(p => !p.placeholder);
+              const subKey = cat+"_"+sub;
+              const subOpen = openSubs[subKey] === true || searchText.trim() !== "";
+              if (realItems.length === 0) return (
+                <div key={sub} style={{ padding:"8px 0", borderBottom:"1px solid "+C.border, marginTop:6 }}>
+                  <div style={{ fontSize:12, color:C.sub, fontWeight:700 }}>{sub}</div>
+                  <div style={{ fontSize:12, color:C.sub, padding:"6px 0" }}>（商品なし）</div>
+                </div>
+              );
+              return (
+                <div key={sub} style={{ padding:"8px 0", borderBottom:"1px solid "+C.border, marginTop:6 }}>
+                  <div onClick={() => setOpenSubs(prev=>({...prev,[subKey]:!subOpen}))}
+                    style={{ display:"flex", justifyContent:"space-between", alignItems:"center", cursor:"pointer", marginBottom:subOpen?4:0 }}>
+                    <div style={{ display:"flex", alignItems:"center", gap:7 }}>
+                      {selectMode && (
+                        <div onClick={e => { e.stopPropagation(); toggleGroupSelect(realItems); }}
+                          style={{ width:20, height:20, borderRadius:6, border:"2px solid "+(groupAllSelected(realItems)?C.accent:C.border), background:groupAllSelected(realItems)?C.accent:"#fff", display:"flex", alignItems:"center", justifyContent:"center", flexShrink:0, cursor:"pointer" }}>
+                          {groupAllSelected(realItems) && <span style={{ color:"#fff", fontSize:12, fontWeight:800 }}>✓</span>}
+                        </div>
+                      )}
+                      <div style={{ fontSize:12, color:C.sub, fontWeight:700 }}>{sub}</div>
+                    </div>
+                    <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+                      <span style={{ fontSize:11, color:C.sub }}>{realItems.length}品目</span>
+                      <span style={{ fontSize:11, color:C.sub }}>{subOpen?"▲":"▼"}</span>
+                    </div>
+                  </div>
+                  {subOpen && realItems.map(p => (
+                    <div key={p.id} onClick={() => selectMode && toggleSelect(p.id)}
+                      style={{ padding:"9px 0", borderBottom:"1px dashed "+C.border, cursor:selectMode?"pointer":"default", background:selectMode&&selectedIds.has(p.id)?"#f5f0e8":"transparent", borderRadius:selectMode?8:0 }}>
+                      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:8 }}>
+                        {selectMode && (
+                          <div style={{ width:24, height:24, borderRadius:7, border:"2px solid "+(selectedIds.has(p.id)?C.accent:C.border), background:selectedIds.has(p.id)?C.accent:"#fff", display:"flex", alignItems:"center", justifyContent:"center", flexShrink:0 }}>
+                            {selectedIds.has(p.id) && <span style={{ color:"#fff", fontSize:14, fontWeight:800 }}>✓</span>}
+                          </div>
+                        )}
+                        <div style={{ minWidth:0, flex:1 }}>
+                          <div style={{ fontWeight:700, fontSize:14 }}>{p.name}</div>
+                          <div style={{ fontSize:11, color:C.sub, marginTop:1 }}>{view!=="gyomu"?`売価${yen(p.price)}・`:""}原価{yen(p.cost)}・最小{p.minStock}個{p.subCategory?"・"+p.subCategory:""}</div>
+                        </div>
+                        {!selectMode && (
+                          <div style={{ display:"flex", alignItems:"center", gap:8, flexShrink:0 }}>
+                            <button onClick={() => changeStock(p, -1)}
+                              style={{ width:34, height:34, borderRadius:10, border:"1px solid "+C.border, background:"#fff", fontSize:18, fontWeight:700, color:C.text, cursor:"pointer" }}>−</button>
+                            <span style={{ fontSize:20, fontWeight:800, minWidth:30, textAlign:"center", color:stockColor(p) }}>{p.stock||0}</span>
+                            <button onClick={() => changeStock(p, 1)}
+                              style={{ width:34, height:34, borderRadius:10, border:"1px solid "+C.border, background:"#fff", fontSize:18, fontWeight:700, color:C.text, cursor:"pointer" }}>＋</button>
+                          </div>
+                        )}
+                      </div>
+                      {!selectMode && (
+                        <div style={{ display:"flex", gap:6, justifyContent:"flex-end", marginTop:6 }}>
+                          {view === "hanbai" && (
+                            <button onClick={() => setTransferModal({ source:p, qty:1, targetId:null, targetSearch:"" })}
+                              style={{ fontSize:12, color:"#7a9aba", background:"none", border:"1px solid #7a9aba", borderRadius:8, padding:"4px 12px", cursor:"pointer" }}>業務に卸す</button>
+                          )}
+                          <button onClick={() => openEdit(p)}
+                            style={{ fontSize:12, color:C.accent, background:"none", border:"1px solid "+C.accent, borderRadius:8, padding:"4px 12px", cursor:"pointer" }}>編集</button>
+                          <button onClick={() => deleteProduct(p)}
+                            style={{ fontSize:12, color:C.red, background:"none", border:"1px solid "+C.red, borderRadius:8, padding:"4px 12px", cursor:"pointer" }}>削除</button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              );
+            })}
+          </div>
+          );
+        })}
+      </div>
+
+      {/* 店販→業務 卸しモーダル */}
+      {transferModal && (() => {
+        const isShop = c => shopCats.includes(c);
+        const gyomuProducts = products.filter(x => !x.placeholder && !isShop(x.category||""));
+        const q = transferModal.targetSearch.trim();
+        const qn = q ? (typeof normalize === "function" ? normalize(q) : q.toLowerCase()) : "";
+        const candidates = (qn
+          ? gyomuProducts.filter(x => (typeof normalize === "function" ? normalize(x.name) : x.name.toLowerCase()).includes(qn))
+          : gyomuProducts.filter(x => x.name === transferModal.source.name).concat(gyomuProducts.filter(x => x.name !== transferModal.source.name))
+        ).slice(0, 30);
+        const target = products.find(x => x.id === transferModal.targetId);
+        return (
+          <div style={{ position:"fixed", inset:0, zIndex:960, display:"flex", alignItems:"center", justifyContent:"center", padding:"20px 16px", boxSizing:"border-box" }}>
+            <div style={{ position:"absolute", inset:0, background:"rgba(0,0,0,0.5)" }} onClick={() => setTransferModal(null)} />
+            <div style={{ position:"relative", zIndex:1, background:"#fff", borderRadius:16, padding:20, width:"100%", maxWidth:420, maxHeight:"85vh", overflowY:"auto", WebkitOverflowScrolling:"touch" }}>
+              <div style={{ fontWeight:800, fontSize:16, marginBottom:4 }}>業務に卸す</div>
+              <div style={{ fontSize:12.5, color:C.sub, marginBottom:16 }}>{transferModal.source.name}(店販・在庫{transferModal.source.stock||0})を業務用に振り替えます</div>
+
+              <div style={{ fontSize:12, fontWeight:700, color:C.sub, marginBottom:6 }}>数量</div>
+              <div style={{ display:"flex", alignItems:"center", gap:10, marginBottom:16 }}>
+                <button onClick={() => setTransferModal(m => ({...m, qty: Math.max(1, Number(m.qty||1)-1)}))}
+                  style={{ width:34, height:34, borderRadius:10, border:"1px solid "+C.border, background:"#fff", fontSize:18, fontWeight:700, cursor:"pointer" }}>−</button>
+                <input type="number" inputMode="numeric" value={transferModal.qty} onChange={e => setTransferModal(m => ({...m, qty: e.target.value.replace(/[^0-9]/g,"")}))}
+                  style={{ width:60, textAlign:"center", fontSize:18, fontWeight:800, border:"1px solid "+C.border, borderRadius:10, padding:"6px 0" }} />
+                <button onClick={() => setTransferModal(m => ({...m, qty: Number(m.qty||0)+1}))}
+                  style={{ width:34, height:34, borderRadius:10, border:"1px solid "+C.border, background:"#fff", fontSize:18, fontWeight:700, cursor:"pointer" }}>＋</button>
+              </div>
+
+              <div style={{ fontSize:12, fontWeight:700, color:C.sub, marginBottom:6 }}>卸し先(業務側の商品)</div>
+              {target ? (
+                <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", background:"#f5ede0", borderRadius:10, padding:"10px 12px", marginBottom:10 }}>
+                  <div>
+                    <div style={{ fontSize:13, fontWeight:700 }}>{target.name}</div>
+                    <div style={{ fontSize:11, color:C.sub }}>現在庫{target.stock||0} → 卸し後{(target.stock||0)+Number(transferModal.qty||0)}</div>
+                  </div>
+                  <button onClick={() => setTransferModal(m => ({...m, targetId:null}))}
+                    style={{ fontSize:12, color:C.sub, background:"none", border:"none", cursor:"pointer" }}>変更</button>
+                </div>
+              ) : (
+                <React.Fragment>
+                  <input value={transferModal.targetSearch} onChange={e => setTransferModal(m => ({...m, targetSearch:e.target.value}))}
+                    placeholder="業務商品を検索(空欄で候補を表示)"
+                    style={{ width:"100%", boxSizing:"border-box", padding:"9px 12px", borderRadius:10, border:"1px solid "+C.border, fontSize:13, marginBottom:8 }} />
+                  <div style={{ maxHeight:180, overflowY:"auto", border:"1px solid "+C.border, borderRadius:10, marginBottom:16 }}>
+                    {candidates.length === 0 ? (
+                      <div style={{ padding:12, fontSize:12, color:C.sub, textAlign:"center" }}>該当する業務商品がありません</div>
+                    ) : candidates.map(c => (
+                      <div key={c.id} onClick={() => setTransferModal(m => ({...m, targetId:c.id}))}
+                        style={{ padding:"9px 12px", borderBottom:"1px solid "+C.border, cursor:"pointer", fontSize:12.5 }}>
+                        {c.name}{c.name===transferModal.source.name && <span style={{ color:"#2a8a5f", fontSize:10.5, marginLeft:6 }}>(同名)</span>}
+                        <span style={{ color:C.sub, fontSize:11 }}> ・在庫{c.stock||0}</span>
+                      </div>
+                    ))}
+                  </div>
+                </React.Fragment>
+              )}
+
+              <div style={{ display:"flex", gap:8, marginTop: target ? 6 : 0 }}>
+                <button onClick={() => setTransferModal(null)} style={{ flex:1, padding:"11px 0", borderRadius:10, border:"1px solid "+C.border, background:"#fff", color:C.sub, fontWeight:700, fontSize:13 }}>キャンセル</button>
+                <button onClick={doTransfer} disabled={transferSaving || !target} style={{ flex:2, padding:"11px 0", borderRadius:10, border:"none", background:(transferSaving||!target)?C.sub:"#7a9aba", color:"#fff", fontWeight:800, fontSize:13 }}>{transferSaving ? "処理中..." : "この内容で卸す"}</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 追加/編集モーダル */}
+      {modal && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.5)", zIndex:900, display:"flex", alignItems:"center", justifyContent:"center", padding:"20px 16px" }}
+          onClick={e => { if (e.target === e.currentTarget) setModal(null); }}>
+          <div style={{ background:C.card, borderRadius:20, width:"100%", maxWidth:440, maxHeight:"80vh", overflowY:"auto", WebkitOverflowScrolling:"touch", padding:20, boxShadow:"0 20px 60px rgba(0,0,0,0.3)" }}>
+            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:14 }}>
+              <div style={{ fontWeight:800, fontSize:16 }}>{modal.mode==="add" ? "商品を追加" : "商品を編集"}<span style={{ fontSize:12, color:C.sub, fontWeight:600, marginLeft:8 }}>{(form.category ? shopCats.includes(form.category) : view==="hanbai")?"店販":"業務"}</span></div>
+              <button onClick={() => setModal(null)} style={{ background:"none", border:"none", fontSize:22, color:C.sub, cursor:"pointer", padding:"0 4px" }}>✕</button>
+            </div>
+            <div style={{ marginBottom:12 }}>
+              <div style={css.label}>商品名 *</div>
+              <input value={form.name} onChange={e=>setForm(p=>({...p,name:e.target.value}))} style={css.input} />
+            </div>
+            <div style={{ marginBottom:12 }}>
+              <div style={css.label}>商品コード（納品書の番号・読み取り照合用）</div>
+              <input inputMode="numeric" value={form.code} onChange={e=>setForm(p=>({...p,code:e.target.value.replace(/[^0-9]/g,"")}))} placeholder="例：902786" style={css.input} />
+            </div>
+            <div style={{ marginBottom:12 }}>
+              <div style={css.label}>カテゴリ *</div>
+              <input value={form.category} onChange={e=>setForm(p=>({...p,category:e.target.value}))} placeholder="例：カラー剤" style={css.input} />
+              {existingCats.length > 0 && (
+                <div style={{ display:"flex", flexWrap:"wrap", gap:6, marginTop:6 }}>
+                  {existingCats.map(c => (
+                    <button key={c} onClick={() => setForm(p=>({...p,category:c}))}
+                      style={{ padding:"5px 10px", borderRadius:14, border:"1px solid "+(form.category===c?C.accent:C.border), background:form.category===c?"#f5f0e8":"#fff", color:form.category===c?C.accent:C.sub, fontSize:12, fontWeight:700, cursor:"pointer" }}>{c}</button>
+                  ))}
+                </div>
+              )}
+              {modal.mode==="edit" && otherCats.length > 0 && (
+                <div style={{ marginTop:10, paddingTop:10, borderTop:"1px dashed "+C.border }}>
+                  <div style={{ fontSize:11, color:C.sub, marginBottom:6 }}>↔ {view==="hanbai"?"業務":"店販"}に移動する場合はこちらから選択</div>
+                  <div style={{ display:"flex", flexWrap:"wrap", gap:6 }}>
+                    {otherCats.map(c => (
+                      <button key={c} onClick={() => setForm(p=>({...p,category:c}))}
+                        style={{ padding:"5px 10px", borderRadius:14, border:"1px solid "+(form.category===c?C.accent:C.border), background:form.category===c?"#f5f0e8":C.bg, color:form.category===c?C.accent:C.sub, fontSize:12, fontWeight:700, cursor:"pointer" }}>{c}</button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+            <div style={{ marginBottom:12 }}>
+              <div style={css.label}>サブカテゴリ（メーカー等）</div>
+              <input value={form.subCategory} onChange={e=>setForm(p=>({...p,subCategory:e.target.value}))} placeholder="例：フユヒロ" style={css.input} />
+              {existingSubs.length > 0 && (
+                <div style={{ display:"flex", flexWrap:"wrap", gap:6, marginTop:6 }}>
+                  {existingSubs.map(s => (
+                    <button key={s} onClick={() => setForm(p=>({...p,subCategory:s}))}
+                      style={{ padding:"5px 10px", borderRadius:14, border:"1px solid "+(form.subCategory===s?C.accent:C.border), background:form.subCategory===s?"#f5f0e8":"#fff", color:form.subCategory===s?C.accent:C.sub, fontSize:12, fontWeight:700, cursor:"pointer" }}>{s}</button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", padding:"10px 2px", marginBottom:12, borderTop:`1px solid ${C.border}`, borderBottom:`1px solid ${C.border}` }}>
+              <span style={{ fontSize:14, color:C.sub }}>お客様ページへの公開</span>
+              <button onClick={() => setForm(p=>({...p,isPublic:!p.isPublic}))} style={{ width:48, height:28, borderRadius:14, border:"none", background:form.isPublic?"#E8DCC3":"#d1d1d6", cursor:"pointer", position:"relative", flexShrink:0 }}>
+                <div style={{ width:22, height:22, borderRadius:"50%", background:"#fff", position:"absolute", top:3, left:form.isPublic?23:3, transition:"left 0.2s", boxShadow:"0 1px 4px rgba(0,0,0,0.2)" }} />
+              </button>
+            </div>
+            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, marginBottom:12 }}>
+              {[["price","売価"],["cost","原価"],["stock","在庫数"],["minStock","最小在庫"]].filter(([k]) => k !== "price" || view !== "gyomu").map(([k,l]) => (
+                <div key={k}>
+                  <div style={css.label}>{l}</div>
+                  <input type="number" inputMode="numeric" value={form[k]} onChange={e=>setForm(p=>({...p,[k]:e.target.value}))} style={{ ...css.input, textAlign:"right" }} />
+                </div>
+              ))}
+            </div>
+            <button onClick={saveProduct} disabled={saving}
+              style={{ width:"100%", marginTop:4, padding:14, borderRadius:12, border:"none", background:saving?C.sub:C.accent, color:"#fff", fontWeight:800, fontSize:15, cursor:"pointer" }}>
+              {saving ? "保存中..." : (modal.mode==="add" ? "追加する" : "更新する")}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 一括編集モーダル */}
+      {bulkEditModal && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.5)", zIndex:900, display:"flex", alignItems:"center", justifyContent:"center", padding:"20px 16px" }}
+          onClick={e => { if (e.target === e.currentTarget) setBulkEditModal(null); }}>
+          <div style={{ background:C.card, borderRadius:20, width:"100%", maxWidth:440, maxHeight:"80vh", overflowY:"auto", WebkitOverflowScrolling:"touch", padding:20, boxShadow:"0 20px 60px rgba(0,0,0,0.3)" }}>
+            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:6 }}>
+              <div style={{ fontWeight:800, fontSize:16 }}>一括編集<span style={{ fontSize:12, color:C.sub, fontWeight:600, marginLeft:8 }}>{selectedIds.size}件</span></div>
+              <button onClick={() => setBulkEditModal(null)} style={{ background:"none", border:"none", fontSize:22, color:C.sub, cursor:"pointer", padding:"0 4px" }}>✕</button>
+            </div>
+            <div style={{ fontSize:12, color:C.sub, lineHeight:1.6, marginBottom:14 }}>
+              チェックを入れた項目だけ、選択した商品すべてに反映されます。
+            </div>
+
+            {[
+              { key:"category", label:"カテゴリ", type:"cats" },
+              { key:"subCategory", label:"サブカテゴリ（メーカー等）", type:"subs" },
+              { key:"price", label:"売価", type:"num" },
+              { key:"cost", label:"原価", type:"num" },
+              { key:"minStock", label:"最小在庫", type:"num" },
+            ].filter(f => f.key !== "price" || view !== "gyomu").map(f => (
+              <div key={f.key} style={{ marginBottom:14, opacity:bulkEditModal.use[f.key]?1:0.5 }}>
+                <label style={{ display:"flex", alignItems:"center", gap:8, marginBottom:6, cursor:"pointer" }}>
+                  <input type="checkbox" checked={!!bulkEditModal.use[f.key]}
+                    onChange={e => setBulkEditModal(p => ({ ...p, use:{ ...p.use, [f.key]: e.target.checked } }))} />
+                  <span style={{ fontSize:12, color:C.sub, fontWeight:700 }}>{f.label}を変更する</span>
+                </label>
+                {f.type === "cats" ? (
+                  <div>
+                    <input value={bulkEditModal.category} disabled={!bulkEditModal.use.category}
+                      onChange={e=>setBulkEditModal(p=>({...p,category:e.target.value}))} placeholder="例：カラー剤" style={css.input} />
+                    {existingCats.length > 0 && bulkEditModal.use.category && (
+                      <div style={{ display:"flex", flexWrap:"wrap", gap:6, marginTop:6 }}>
+                        {existingCats.map(c => (
+                          <button key={c} onClick={() => setBulkEditModal(p=>({...p,category:c}))}
+                            style={{ padding:"5px 10px", borderRadius:14, border:"1px solid "+(bulkEditModal.category===c?C.accent:C.border), background:bulkEditModal.category===c?"#f5f0e8":"#fff", color:bulkEditModal.category===c?C.accent:C.sub, fontSize:12, fontWeight:700, cursor:"pointer" }}>{c}</button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : f.type === "subs" ? (
+                  <div>
+                    <input value={bulkEditModal.subCategory} disabled={!bulkEditModal.use.subCategory}
+                      onChange={e=>setBulkEditModal(p=>({...p,subCategory:e.target.value}))} placeholder="例：フユヒロ" style={css.input} />
+                    {bulkEditModal.use.subCategory && getSubsForCat(bulkEditModal.category || (existingCats[0]||"")).length > 0 && (
+                      <div style={{ display:"flex", flexWrap:"wrap", gap:6, marginTop:6 }}>
+                        {getSubsForCat(bulkEditModal.category || (existingCats[0]||"")).map(s => (
+                          <button key={s} onClick={() => setBulkEditModal(p=>({...p,subCategory:s}))}
+                            style={{ padding:"5px 10px", borderRadius:14, border:"1px solid "+(bulkEditModal.subCategory===s?C.accent:C.border), background:bulkEditModal.subCategory===s?"#f5f0e8":"#fff", color:bulkEditModal.subCategory===s?C.accent:C.sub, fontSize:12, fontWeight:700, cursor:"pointer" }}>{s}</button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <input type="number" inputMode="numeric" disabled={!bulkEditModal.use[f.key]} value={bulkEditModal[f.key]}
+                    onChange={e=>setBulkEditModal(p=>({...p,[f.key]:e.target.value}))} style={{ ...css.input, textAlign:"right" }} />
+                )}
+              </div>
+            ))}
+
+            <button onClick={() => {
+              const fields = {};
+              if (bulkEditModal.use.category) fields.category = bulkEditModal.category;
+              if (bulkEditModal.use.subCategory) fields.subCategory = bulkEditModal.subCategory;
+              if (bulkEditModal.use.price) fields.price = bulkEditModal.price;
+              if (bulkEditModal.use.cost) fields.cost = bulkEditModal.cost;
+              if (bulkEditModal.use.minStock) fields.minStock = bulkEditModal.minStock;
+              applyBulkEdit(fields);
+            }} disabled={saving}
+              style={{ width:"100%", marginTop:4, padding:14, borderRadius:12, border:"none", background:saving?C.sub:C.accent, color:"#fff", fontWeight:800, fontSize:15, cursor:"pointer" }}>
+              {saving ? "保存中..." : selectedIds.size + "件に反映する"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 読み取りモーダル */}
+      {scanModal && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.5)", zIndex:900, display:"flex", alignItems:"center", justifyContent:"center", padding:"20px 16px" }}
+          onClick={e => { if (e.target === e.currentTarget) setScanModal(null); }}>
+          <div style={{ background:C.card, borderRadius:20, width:"100%", maxWidth:440, maxHeight:"80vh", overflowY:"auto", WebkitOverflowScrolling:"touch", padding:20, boxShadow:"0 20px 60px rgba(0,0,0,0.3)" }}>
+            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:12 }}>
+              <div style={{ fontWeight:800, fontSize:16 }}>納品書・タグ読み取り</div>
+              <button onClick={() => setScanModal(null)} style={{ background:"none", border:"none", fontSize:22, color:C.sub, cursor:"pointer", padding:"0 4px" }}>✕</button>
+            </div>
+
+            {!scanModal.result ? (
+              <div>
+                <div style={{ display:"flex", gap:8, marginBottom:10 }}>
+                  <button onClick={() => cameraInputRef.current && cameraInputRef.current.click()} disabled={ocrBusy}
+                    style={{ flex:1, padding:"12px 0", borderRadius:12, border:"none", background:ocrBusy?C.sub:C.accent, color:"#fff", fontWeight:800, fontSize:14, cursor:"pointer" }}>
+                    📷 カメラで撮影
+                  </button>
+                  <button onClick={() => libInputRef.current && libInputRef.current.click()} disabled={ocrBusy}
+                    style={{ flex:1, padding:"12px 0", borderRadius:12, border:"1.5px solid "+C.accent, background:"#fff", color:ocrBusy?C.sub:C.accent, fontWeight:800, fontSize:14, cursor:"pointer" }}>
+                    写真から選択
+                  </button>
+                </div>
+                <input type="file" accept="image/*" capture="environment" ref={cameraInputRef} style={{ display:"none" }}
+                  onChange={e => { const f = e.target.files && e.target.files[0]; if (f) ocrImage(f); e.target.value = ""; }} />
+                <input type="file" accept="image/*" ref={libInputRef} style={{ display:"none" }}
+                  onChange={e => { const f = e.target.files && e.target.files[0]; if (f) ocrImage(f); e.target.value = ""; }} />
+                {ocrBusy && (
+                  <div style={{ marginBottom:10 }}>
+                    <div style={{ fontSize:13, color:C.accent, fontWeight:700, textAlign:"center", marginBottom:6 }}>
+                      読み取り中...
+                    </div>
+                    <div style={{ fontSize:11, color:C.sub, textAlign:"center", marginTop:4 }}>初回はモデルファイルのダウンロードで時間がかかることがあります</div>
+                  </div>
+                )}
+                <div style={{ fontSize:12, color:C.sub, lineHeight:1.7, marginBottom:8 }}>
+                  読み取った文字は下の欄に入ります（手直しもできます）。文字欄を<b>長押し→「テキストをスキャン」</b>でも読み取れます。
+                </div>
+                <textarea value={scanModal.text} onChange={e=>setScanModal(p=>({...p,text:e.target.value}))} rows={6}
+                  placeholder="カメラ・写真から読み取るか、ここを長押し→「テキストをスキャン」"
+                  style={{ width:"100%", boxSizing:"border-box", border:"1px solid "+C.border, borderRadius:10, padding:"10px 12px", fontSize:13, fontFamily:"inherit", resize:"vertical" }} />
+                <button onClick={() => {
+                  const r = matchReceiptLines(scanModal.text, products);
+                  if (!r.matches.length && !r.unmatched.length) return notify("商品名を読み取れませんでした","error");
+                  setScanModal(p => ({ ...p, result: r }));
+                }}
+                  style={{ width:"100%", marginTop:10, padding:13, borderRadius:12, border:"none", background:C.accent, color:"#fff", fontWeight:800, fontSize:14, cursor:"pointer" }}>
+                  商品と照合する
+                </button>
+              </div>
+            ) : (
+              <div>
+                <div style={{ display:"flex", gap:8, marginBottom:12 }}>
+                  {[["in","入庫（＋）"],["out","出庫（−）"]].map(([k,l]) => (
+                    <button key={k} onClick={() => setScanModal(p=>({...p,dir:k}))}
+                      style={{ flex:1, padding:"9px 0", borderRadius:20, border:"1.5px solid "+(scanModal.dir===k?C.accent:C.border), background:scanModal.dir===k?C.accent:"#fff", color:scanModal.dir===k?"#fff":C.text, fontWeight:700, fontSize:13, cursor:"pointer" }}>{l}</button>
+                  ))}
+                </div>
+
+                {scanModal.result.matches.length === 0
+                  ? <div style={{ fontSize:13, color:C.sub, textAlign:"center", padding:"8px 0" }}>一致する登録商品はありませんでした</div>
+                  : scanModal.result.matches.map((m, i) => (
+                    <div key={m.product.id} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:8, padding:"9px 0", borderBottom:"1px solid "+C.border }}>
+                      <div style={{ minWidth:0, flex:1 }}>
+                        <div style={{ fontWeight:700, fontSize:14 }}>{m.product.name}</div>
+                        <div style={{ fontSize:11, color:C.sub }}>現在庫 {m.product.stock||0}個</div>
+                      </div>
+                      <div style={{ display:"flex", alignItems:"center", gap:8, flexShrink:0 }}>
+                        <button onClick={() => setScanModal(p => { const ms=[...p.result.matches]; ms[i]={...ms[i], qty:Math.max(0, ms[i].qty-1)}; return {...p, result:{...p.result, matches:ms}}; })}
+                          style={{ width:32, height:32, borderRadius:10, border:"1px solid "+C.border, background:"#fff", fontSize:16, fontWeight:700, cursor:"pointer" }}>−</button>
+                        <span style={{ fontSize:18, fontWeight:800, minWidth:26, textAlign:"center", color:m.qty>0?(scanModal.dir==="out"?C.red:C.green):C.sub }}>{m.qty}</span>
+                        <button onClick={() => setScanModal(p => { const ms=[...p.result.matches]; ms[i]={...ms[i], qty:ms[i].qty+1}; return {...p, result:{...p.result, matches:ms}}; })}
+                          style={{ width:32, height:32, borderRadius:10, border:"1px solid "+C.border, background:"#fff", fontSize:16, fontWeight:700, cursor:"pointer" }}>＋</button>
+                      </div>
+                    </div>
+                  ))}
+
+                {scanModal.result.matches.length > 0 && (
+                  <button onClick={applyScan} disabled={saving}
+                    style={{ width:"100%", marginTop:12, padding:13, borderRadius:12, border:"none", background:saving?C.sub:(scanModal.dir==="out"?C.red:C.accent), color:"#fff", fontWeight:800, fontSize:14, cursor:"pointer" }}>
+                    {saving ? "保存中..." : (scanModal.dir==="out" ? "出庫を反映する" : "入庫を反映する")}
+                  </button>
+                )}
+
+                {scanModal.result.unmatched.length > 0 && (
+                  <div style={{ marginTop:16, background:"#f9f6f0", border:"1px solid "+C.border, borderRadius:12, padding:12 }}>
+                    <div style={{ fontSize:12, color:C.sub, fontWeight:700, marginBottom:8 }}>未登録の可能性がある行（チェックしたものを一括登録）</div>
+                    {scanModal.result.unmatched.slice(0,15).map((ln, i) => {
+                      const checkedSet = scanModal.bulkChecked || new Set(scanModal.result.unmatched.map((_,idx)=>idx));
+                      const checked = checkedSet.has(i);
+                      return (
+                        <label key={i} style={{ display:"flex", alignItems:"center", gap:8, padding:"6px 0", cursor:"pointer" }}>
+                          <input type="checkbox" checked={checked}
+                            onChange={e => setScanModal(p => {
+                              const cs = new Set(p.bulkChecked || p.result.unmatched.map((_,idx)=>idx));
+                              if (e.target.checked) cs.add(i); else cs.delete(i);
+                              return { ...p, bulkChecked: cs };
+                            })} />
+                          <span style={{ fontSize:13, color:C.text }}>{ln}</span>
+                        </label>
+                      );
+                    })}
+
+                    <div style={{ marginTop:12, paddingTop:12, borderTop:"1px dashed "+C.border }}>
+                      <div style={{ fontSize:12, color:C.sub, fontWeight:700, marginBottom:8 }}>登録する内容（全て共通で設定）</div>
+                      <input value={scanModal.bulkCat||""} onChange={e=>setScanModal(p=>({...p,bulkCat:e.target.value}))}
+                        placeholder="カテゴリ（例：カラー剤）* 必須" style={{ ...css.input, marginBottom:6 }} />
+                      {existingCats.length > 0 && (
+                        <div style={{ display:"flex", flexWrap:"wrap", gap:6, marginBottom:8 }}>
+                          {existingCats.map(c => (
+                            <button key={c} onClick={() => setScanModal(p=>({...p,bulkCat:c}))}
+                              style={{ padding:"5px 10px", borderRadius:14, border:"1px solid "+(scanModal.bulkCat===c?C.accent:C.border), background:scanModal.bulkCat===c?"#eee6d8":"#fff", color:scanModal.bulkCat===c?C.accent:C.sub, fontSize:12, fontWeight:700, cursor:"pointer" }}>{c}</button>
+                          ))}
+                        </div>
+                      )}
+                      <input value={scanModal.bulkSub||""} onChange={e=>setScanModal(p=>({...p,bulkSub:e.target.value}))}
+                        placeholder="サブカテゴリ・メーカー（任意）" style={{ ...css.input, marginBottom:8 }} />
+                      <div style={{ display:"grid", gridTemplateColumns:view==="gyomu"?"1fr 1fr":"1fr 1fr 1fr", gap:8 }}>
+                        {view !== "gyomu" && (
+                          <input type="number" inputMode="numeric" value={scanModal.bulkPrice||""} onChange={e=>setScanModal(p=>({...p,bulkPrice:e.target.value}))}
+                            placeholder="売価" style={{ ...css.input, textAlign:"right", fontSize:14 }} />
+                        )}
+                        <input type="number" inputMode="numeric" value={scanModal.bulkCost||""} onChange={e=>setScanModal(p=>({...p,bulkCost:e.target.value}))}
+                          placeholder="原価" style={{ ...css.input, textAlign:"right", fontSize:14 }} />
+                        <input type="number" inputMode="numeric" value={scanModal.bulkMin||""} onChange={e=>setScanModal(p=>({...p,bulkMin:e.target.value}))}
+                          placeholder="最小" style={{ ...css.input, textAlign:"right", fontSize:14 }} />
+                      </div>
+                      <button onClick={async () => {
+                        const checkedSet = scanModal.bulkChecked || new Set(scanModal.result.unmatched.map((_,idx)=>idx));
+                        const lines = scanModal.result.unmatched.filter((_,idx) => checkedSet.has(idx));
+                        const ok = await bulkRegister(lines, { category:scanModal.bulkCat||"", subCategory:scanModal.bulkSub||"", price:scanModal.bulkPrice||"", cost:scanModal.bulkCost||"", minStock:scanModal.bulkMin||"3" });
+                        if (ok) setScanModal(null);
+                      }} disabled={saving}
+                        style={{ width:"100%", marginTop:10, padding:13, borderRadius:12, border:"none", background:saving?C.sub:C.accent, color:"#fff", fontWeight:800, fontSize:14, cursor:"pointer" }}>
+                        {saving ? "登録中..." : "チェックした行を一括登録"}
+                      </button>
+                      <div style={{ fontSize:11, color:C.sub, marginTop:6, lineHeight:1.6 }}>
+                        登録後、在庫数は0から始まります。個別の商品名やカテゴリの微調整は一覧の「編集」、複数まとめて直す場合は「商品を選択して一括編集」をご利用ください。
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <button onClick={() => setScanModal(p=>({ ...p, result:null }))}
+                  style={{ width:"100%", marginTop:12, padding:10, borderRadius:10, border:"1px solid "+C.border, background:"#fff", color:C.sub, fontWeight:700, fontSize:13, cursor:"pointer" }}>
+                  ← 読み取りをやり直す
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* トースト */}
+      {toast && (
+        <div style={{ position:"fixed", bottom:96, left:"50%", transform:"translateX(-50%)", background:toast.type==="error"?C.red:"#2a2218", color:"#fff", padding:"10px 20px", borderRadius:12, fontSize:14, fontWeight:700, zIndex:1000, whiteSpace:"pre-wrap", maxWidth:"85vw", textAlign:"center", boxShadow:"0 4px 12px rgba(0,0,0,0.25)" }}>
+          {toast.msg}
+        </div>
+      )}
+
+      {/* 下部固定：商品追加 / 選択モード時は一括編集バー */}
+      <div style={{ position:"fixed", bottom:0, left:0, right:0, zIndex:100 }}>
+        {selectMode ? (
+          <div style={{ maxWidth:480, margin:"0 auto", padding:"10px 16px calc(10px + env(safe-area-inset-bottom))", background:"rgba(250,248,244,0.97)", borderTop:"1px solid "+C.border, display:"flex", alignItems:"center", gap:10 }}>
+            <div style={{ fontSize:13, fontWeight:700, color:C.text, whiteSpace:"nowrap" }}>{selectedIds.size}件選択中</div>
+            <button onClick={exitSelectMode}
+              style={{ padding:"12px 14px", borderRadius:12, border:"1px solid "+C.border, background:"#fff", color:C.sub, fontWeight:700, fontSize:14, cursor:"pointer" }}>
+              キャンセル
+            </button>
+            <button onClick={() => setBulkEditModal({ category:"", subCategory:"", price:"", cost:"", minStock:"", use:{} })} disabled={selectedIds.size===0}
+              style={{ flex:1, padding:14, borderRadius:12, border:"none", background:selectedIds.size===0?C.sub:C.accent, color:"#fff", fontWeight:800, fontSize:15, cursor:"pointer" }}>
+              一括編集
+            </button>
+          </div>
+        ) : (
+          <div style={{ maxWidth:480, margin:"0 auto", padding:"10px 16px calc(10px + env(safe-area-inset-bottom))", background:"rgba(250,248,244,0.95)", borderTop:"1px solid "+C.border, display:"flex", gap:8 }}>
+            <button onClick={() => setScanModal({ text:"", result:null, dir:"in" })}
+              style={{ flex:1, padding:14, borderRadius:12, border:"1.5px solid "+C.accent, background:"#fff", color:C.accent, fontWeight:800, fontSize:15, cursor:"pointer" }}>
+              読み取り
+            </button>
+            <button onClick={openAdd}
+              style={{ flex:1, padding:14, borderRadius:12, border:"none", background:C.accent, color:"#fff", fontWeight:800, fontSize:15, cursor:"pointer" }}>
+              ＋ 商品を追加
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
