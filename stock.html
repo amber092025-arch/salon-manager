@@ -176,7 +176,7 @@ const css = {
   label: { fontSize:12, color:C.sub, fontWeight:700, marginBottom:6 },
 };
 
-const STOCK_VERSION = "v2026.12.09-a"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
+const STOCK_VERSION = "v2026.12.09-b"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
 
 // ── 棚卸・発注リスト用ヘルパー (v2026.12.07-a) ──
 const stNorm = s => (s || "").normalize("NFKC");
@@ -381,6 +381,15 @@ function App() {
     });
     return Object.entries(map).sort((a, b) => a[0].localeCompare(b[0], "ja"));
   }, [products]);
+  // セクションごとの最終確定（棚卸ログから）と今ラウンドの進捗表示用
+  const stRoundKey = (() => { const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0"); })();
+  const stLastBySection = useMemo(() => {
+    const m = {};
+    (stLog || []).forEach(e => { if (e && e.section) m[e.section] = e; });
+    return m;
+  }, [stLog]);
+  const stDoneThisRound = stSections.filter(([key]) => stLastBySection[key] && stLastBySection[key].round === stRoundKey).length;
+  const stFmtDate = (iso) => { if (!iso) return ""; const d = new Date(iso); if (isNaN(d.getTime())) return ""; return (d.getMonth() + 1) + "/" + d.getDate(); };
   const stOrderList = useMemo(() => {
     const list = [];
     products.filter(p => !p.placeholder).forEach(p => {
@@ -1171,6 +1180,11 @@ function App() {
                 <div style={{ fontSize:12, color:C.sub, lineHeight:1.7, marginBottom:10 }}>
                   在庫数は「未開封」の数です（開封した時点で減らす運用）。未開封と使いかけを分けて数えてください。使いかけは金額計算で0.5本として数えます。入力は自動で下書き保存されるので、途中まで数えて後から続きもできます。
                 </div>
+                {stLoaded && stSections.length > 0 && (
+                  <div style={{ fontSize:12.5, fontWeight:700, color:C.text, marginBottom:10 }}>
+                    {Number(stRoundKey.slice(5))}月の棚卸：全{stSections.length}セクション中 {stDoneThisRound} セクション確定済み（各セクションの右上が最終確認日です）
+                  </div>
+                )}
                 {!stLoaded && <div style={{ textAlign:"center", color:C.sub, fontSize:13, padding:"20px 0" }}>前回の棚卸データを読み込み中...</div>}
                 {stSections.map(([key, items]) => {
                   const tItems = items.filter(p => stEdits[p.id]).map(p => ({ p, u: stEdits[p.id].u, o: stEdits[p.id].o }));
@@ -1184,7 +1198,10 @@ function App() {
                     <div key={key} style={{ ...css.card, padding:12 }}>
                       <div onClick={() => setStOpen(open ? "" : key)} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", cursor:"pointer" }}>
                         <div style={{ fontWeight:800, fontSize:14 }}>{key}</div>
-                        <div style={{ fontSize:12, color:C.sub, flexShrink:0 }}>{tItems.length}/{items.length}件 確認済 {open ? "▲" : "▼"}</div>
+                        <div style={{ textAlign:"right", flexShrink:0 }}>
+                          {(() => { const le = stLastBySection[key]; const thisRound = !!le && le.round === stRoundKey; return <div style={{ fontSize:12, fontWeight:700, color: le ? (thisRound ? C.accent : C.sub) : C.red }}>{le ? ("最終確認 " + stFmtDate(le.at)) : "未確認"}</div>; })()}
+                          <div style={{ fontSize:12, color:C.sub }}>{tItems.length}/{items.length}件 確認済 {open ? "▲" : "▼"}</div>
+                        </div>
                       </div>
                       {open && (
                         <div style={{ marginTop:8 }}>
