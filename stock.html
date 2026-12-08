@@ -176,7 +176,7 @@ const css = {
   label: { fontSize:12, color:C.sub, fontWeight:700, marginBottom:6 },
 };
 
-const STOCK_VERSION = "v2026.12.07-a"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
+const STOCK_VERSION = "v2026.12.09-a"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
 
 // ── 棚卸・発注リスト用ヘルパー (v2026.12.07-a) ──
 const stNorm = s => (s || "").normalize("NFKC");
@@ -194,7 +194,7 @@ function App() {
   const [pinError, setPinError] = useState("");
   const [checking, setChecking] = useState(false);
 
-  const [view, setView] = useState("gyomu"); // gyomu | hanbai
+  const [view, setView] = useState(() => (location.hash === "#stocktake" ? "stocktake" : "gyomu")); // gyomu | hanbai（#stocktakeで開くと棚卸タブから開始）
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [saving, setSaving] = useState(false);
