@@ -176,7 +176,7 @@ const css = {
   label: { fontSize:12, color:C.sub, fontWeight:700, marginBottom:6 },
 };
 
-const STOCK_VERSION = "v2026.12.09-d"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
+const STOCK_VERSION = "v2026.12.09-e"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
 
 // ── 棚卸・発注リスト用ヘルパー (v2026.12.07-a) ──
 const stNorm = s => (s || "").normalize("NFKC");
@@ -381,8 +381,14 @@ function App() {
       const k = stSectionKey(p);
       (map[k] = map[k] || []).push(p);
     });
-    return Object.entries(map).sort((a, b) => a[0].localeCompare(b[0], "ja"));
-  }, [products]);
+    // 業務のセクションを先に、店販を後にまとめる（中はカテゴリ順）
+    return Object.entries(map).sort((a, b) => {
+      const ga = shopCats.includes(a[0].split("｜")[0]) ? 1 : 0;
+      const gb = shopCats.includes(b[0].split("｜")[0]) ? 1 : 0;
+      if (ga !== gb) return ga - gb;
+      return a[0].localeCompare(b[0], "ja");
+    });
+  }, [products, shopCats]);
   // セクションごとの最終確定（棚卸ログから）と今ラウンドの進捗表示用
   const stRoundKey = (() => { const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0"); })();
   const stLastBySection = useMemo(() => {
@@ -391,6 +397,14 @@ function App() {
     return m;
   }, [stLog]);
   const stDoneThisRound = stSections.filter(([key]) => stLastBySection[key] && stLastBySection[key].round === stRoundKey).length;
+  const stGroupProgress = (() => {
+    let gN = 0, gD = 0, sN = 0, sD = 0;
+    stSections.forEach(([key]) => {
+      const done = !!(stLastBySection[key] && stLastBySection[key].round === stRoundKey);
+      if (shopCats.includes(key.split("｜")[0])) { sN++; if (done) sD++; } else { gN++; if (done) gD++; }
+    });
+    return { gN, gD, sN, sD };
+  })();
   const stFmtDate = (iso) => { if (!iso) return ""; const d = new Date(iso); if (isNaN(d.getTime())) return ""; return (d.getMonth() + 1) + "/" + d.getDate(); };
   const stOrderList = useMemo(() => {
     const list = [];
@@ -1185,11 +1199,14 @@ function App() {
                 </div>
                 {stLoaded && stSections.length > 0 && (
                   <div style={{ fontSize:12.5, fontWeight:700, color:C.text, marginBottom:10 }}>
-                    {Number(stRoundKey.slice(5))}月の棚卸：全{stSections.length}セクション中 {stDoneThisRound} セクション確定済み（各セクションの右上が最終確認日です）
+                    {Number(stRoundKey.slice(5))}月の棚卸：業務 {stGroupProgress.gD}/{stGroupProgress.gN}・店販 {stGroupProgress.sD}/{stGroupProgress.sN} セクション確定済み（各セクションの右上が最終確認日です）
                   </div>
                 )}
                 {!stLoaded && <div style={{ textAlign:"center", color:C.sub, fontSize:13, padding:"20px 0" }}>前回の棚卸データを読み込み中...</div>}
-                {stSections.map(([key, items]) => {
+                {stSections.map(([key, items], sIdx) => {
+                  const secIsShop = shopCats.includes(key.split("｜")[0]);
+                  const prevIsShop = sIdx > 0 ? shopCats.includes(stSections[sIdx - 1][0].split("｜")[0]) : null;
+                  const showGroupHead = sIdx === 0 || secIsShop !== prevIsShop;
                   const tItems = items.filter(p => stEdits[p.id]).map(p => ({ p, u: stEdits[p.id].u, o: stEdits[p.id].o }));
                   const open = stOpen === key;
                   const diffRows = tItems.filter(x => x.u !== (x.p.stock || 0));
@@ -1198,7 +1215,11 @@ function App() {
                   const secDiffCost = Math.round(tItems.reduce((s, x) => { const eff = x.u + x.o * 0.5; const b = x.p.stock || 0; return s + (b > eff ? (b - eff) * (x.p.cost || 0) : 0); }, 0));
                   const secVal = Math.round(tItems.reduce((s, x) => s + (x.u + x.o * 0.5) * (x.p.cost || 0), 0));
                   return (
-                    <div key={key} style={{ ...css.card, padding:12 }}>
+                    <React.Fragment key={key}>
+                      {showGroupHead && (
+                        <div style={{ fontSize:13.5, fontWeight:800, color: secIsShop ? C.accent : C.text, margin: sIdx === 0 ? "2px 0 8px" : "18px 0 8px", paddingBottom:4, borderBottom: "2px solid " + (secIsShop ? C.accent : C.border) }}>{secIsShop ? "店販" : "業務"}</div>
+                      )}
+                    <div style={{ ...css.card, padding:12 }}>
                       <div onClick={() => setStOpen(open ? "" : key)} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", cursor:"pointer" }}>
                         <div style={{ display:"flex", alignItems:"center", gap:6, minWidth:0 }}>
                           <div style={{ fontWeight:800, fontSize:14 }}>{key}</div>
@@ -1266,6 +1287,7 @@ function App() {
                         </div>
                       )}
                     </div>
+                    </React.Fragment>
                   );
                 })}
                 {stLog.length > 0 && (
