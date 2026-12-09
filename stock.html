@@ -176,7 +176,7 @@ const css = {
   label: { fontSize:12, color:C.sub, fontWeight:700, marginBottom:6 },
 };
 
-const STOCK_VERSION = "v2026.12.09-c"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
+const STOCK_VERSION = "v2026.12.09-d"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
 
 // ── 棚卸・発注リスト用ヘルパー (v2026.12.07-a) ──
 const stNorm = s => (s || "").normalize("NFKC");
@@ -371,7 +371,9 @@ function App() {
   }, [view, stEdits]);
   const stSetEdit = (p, patch) => setStEdits(prev => {
     const base = prev[p.id] || { u: Math.max(0, p.stock || 0), o: (stLatest[p.id] ? (stLatest[p.id].o || 0) : 0), stockAtEdit: p.stock || 0 };
-    return { ...prev, [p.id]: { ...base, ...patch } };
+    const next = { ...base, ...patch };
+    if (shopCats.includes(p.category || "")) next.o = 0; // 店販に使いかけはないので常に0
+    return { ...prev, [p.id]: next };
   });
   const stSections = useMemo(() => {
     const map = {};
@@ -399,7 +401,7 @@ function App() {
         const base = (lat.s !== undefined && lat.s !== null) ? lat.s : lat.u;
         const diff = (p.stock || 0) - base;
         u = Math.max(0, (lat.u || 0) + diff);
-        o = lat.o || 0;
+        o = shopCats.includes(p.category || "") ? 0 : (lat.o || 0); // 店販は使いかけなし
         est = diff !== 0;
       }
       const min = p.minStock || 0;
@@ -446,7 +448,8 @@ function App() {
             setStRowState(prev => ({ ...prev, [p.id]: { stage: "patched", base: fresh } }));
           }
         }
-        const eff = it.u + it.o * 0.5;
+        const oEff = shopCats.includes(p.category || "") ? 0 : it.o; // 店販は使いかけなし
+        const eff = it.u + oEff * 0.5;
         valuation += eff * (p.cost || 0);
         if (base > eff) diffCost += (base - eff) * (p.cost || 0);
         if (it.u !== base) {
@@ -455,7 +458,7 @@ function App() {
           if (!res.ok) throw new Error("post");
           if (Array.isArray(out) && out[0] && out[0].id) movementIds.push(out[0].id);
         }
-        latestPatch[p.id] = { u: it.u, o: it.o, s: it.u, at: new Date().toISOString() };
+        latestPatch[p.id] = { u: it.u, o: oEff, s: it.u, at: new Date().toISOString() };
         done.push(p.id);
       } catch (e) { failed.push(p.name); }
     }
@@ -1178,7 +1181,7 @@ function App() {
             {stMode === "take" && (
               <div>
                 <div style={{ fontSize:12, color:C.sub, lineHeight:1.7, marginBottom:10 }}>
-                  在庫数は「未開封」の数です（開封した時点で減らす運用）。未開封と使いかけを分けて数えてください。使いかけは金額計算で0.5本として数えます。入力は自動で下書き保存されるので、途中まで数えて後から続きもできます。
+                  在庫数は「未開封」の数です（開封した時点で減らす運用）。未開封と使いかけを分けて数えてください。使いかけは金額計算で0.5本として数えます（店販は未開封だけを数えます）。入力は自動で下書き保存されるので、途中まで数えて後から続きもできます。
                 </div>
                 {stLoaded && stSections.length > 0 && (
                   <div style={{ fontSize:12.5, fontWeight:700, color:C.text, marginBottom:10 }}>
@@ -1212,6 +1215,7 @@ function App() {
                             const ed = stEdits[p.id];
                             const cur = ed || { u: Math.max(0, p.stock || 0), o: (stLatest[p.id] ? (stLatest[p.id].o || 0) : 0) };
                             const lat = stLatest[p.id];
+                            const isShopRow = shopCats.includes(p.category || "");
                             const diff = cur.u - (p.stock || 0);
                             const stale = ed && ed.stockAtEdit !== (p.stock || 0);
                             return (
@@ -1222,7 +1226,7 @@ function App() {
                                 </div>
                                 <div style={{ fontSize:11, color:C.sub, marginTop:1, lineHeight:1.6 }}>
                                   帳簿（未開封）{p.stock || 0}本・原価{yen(p.cost)}・最小{p.minStock}本
-                                  {lat ? <span>・前回 未開封{lat.u}／使いかけ{lat.o}（{String(lat.at || "").slice(0, 10)}）</span> : null}
+                                  {lat ? <span>・前回 未開封{lat.u}{isShopRow ? "" : "／使いかけ" + (lat.o || 0)}（{String(lat.at || "").slice(0, 10)}）</span> : null}
                                   {stale ? <span style={{ color:C.orange, fontWeight:700 }}>・帳簿が変わっています（要再確認）</span> : null}
                                 </div>
                                 <div style={{ display:"flex", alignItems:"center", gap:5, marginTop:6, flexWrap:"wrap" }}>
@@ -1230,10 +1234,14 @@ function App() {
                                   <button onClick={() => stSetEdit(p, { u: Math.max(0, cur.u - 1) })} style={stBtn}>−</button>
                                   <b style={{ minWidth:22, textAlign:"center" }}>{cur.u}</b>
                                   <button onClick={() => stSetEdit(p, { u: cur.u + 1 })} style={stBtn}>＋</button>
-                                  <span style={{ fontSize:12, marginLeft:8 }}>使いかけ</span>
-                                  <button onClick={() => stSetEdit(p, { o: Math.max(0, cur.o - 1) })} style={stBtn}>−</button>
-                                  <b style={{ minWidth:22, textAlign:"center" }}>{cur.o}</b>
-                                  <button onClick={() => stSetEdit(p, { o: cur.o + 1 })} style={stBtn}>＋</button>
+                                  {!isShopRow && (
+                                    <span style={{ display:"flex", alignItems:"center", gap:5 }}>
+                                      <span style={{ fontSize:12, marginLeft:8 }}>使いかけ</span>
+                                      <button onClick={() => stSetEdit(p, { o: Math.max(0, cur.o - 1) })} style={stBtn}>−</button>
+                                      <b style={{ minWidth:22, textAlign:"center" }}>{cur.o}</b>
+                                      <button onClick={() => stSetEdit(p, { o: cur.o + 1 })} style={stBtn}>＋</button>
+                                    </span>
+                                  )}
                                   <button onClick={() => stSetEdit(p, { u: Math.max(0, p.stock || 0), o: 0 })} style={{ marginLeft:"auto", padding:"5px 9px", borderRadius:8, border:"1px solid "+C.border, background:C.bg, fontSize:11.5, fontWeight:700, cursor:"pointer", color:C.text }}>同数にする</button>
                                 </div>
                               </div>
