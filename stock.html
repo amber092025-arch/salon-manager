@@ -176,7 +176,7 @@ const css = {
   label: { fontSize:12, color:C.sub, fontWeight:700, marginBottom:6 },
 };
 
-const STOCK_VERSION = "v2026.12.09-b"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
+const STOCK_VERSION = "v2026.12.09-c"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
 
 // ── 棚卸・発注リスト用ヘルパー (v2026.12.07-a) ──
 const stNorm = s => (s || "").normalize("NFKC");
@@ -1197,7 +1197,10 @@ function App() {
                   return (
                     <div key={key} style={{ ...css.card, padding:12 }}>
                       <div onClick={() => setStOpen(open ? "" : key)} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", cursor:"pointer" }}>
-                        <div style={{ fontWeight:800, fontSize:14 }}>{key}</div>
+                        <div style={{ display:"flex", alignItems:"center", gap:6, minWidth:0 }}>
+                          <div style={{ fontWeight:800, fontSize:14 }}>{key}</div>
+                          {(() => { const isShopSec = shopCats.includes(items[0] ? (items[0].category || "") : ""); return <span style={{ fontSize:10.5, fontWeight:800, padding:"2px 7px", borderRadius:8, background:isShopSec ? C.accent : "#fff", color:isShopSec ? "#fff" : C.sub, border:"1px solid " + (isShopSec ? C.accent : C.border), flexShrink:0 }}>{isShopSec ? "店販" : "業務"}</span>; })()}
+                        </div>
                         <div style={{ textAlign:"right", flexShrink:0 }}>
                           {(() => { const le = stLastBySection[key]; const thisRound = !!le && le.round === stRoundKey; return <div style={{ fontSize:12, fontWeight:700, color: le ? (thisRound ? C.accent : C.sub) : C.red }}>{le ? ("最終確認 " + stFmtDate(le.at)) : "未確認"}</div>; })()}
                           <div style={{ fontSize:12, color:C.sub }}>{tItems.length}/{items.length}件 確認済 {open ? "▲" : "▼"}</div>
@@ -1485,9 +1488,9 @@ function App() {
                   ))}
                 </div>
               )}
-              {modal.mode==="edit" && otherCats.length > 0 && (
+              {otherCats.length > 0 && (
                 <div style={{ marginTop:10, paddingTop:10, borderTop:"1px dashed "+C.border }}>
-                  <div style={{ fontSize:11, color:C.sub, marginBottom:6 }}>↔ {view==="hanbai"?"業務":"店販"}に移動する場合はこちらから選択</div>
+                  <div style={{ fontSize:11, color:C.sub, marginBottom:6 }}>{modal.mode==="edit" ? ("↔ " + (view==="hanbai" ? "業務" : "店販") + "に移動する場合はこちらから選択") : ((view==="hanbai" ? "業務" : "店販") + "の商品を追加する場合はこちらからカテゴリを選択")}</div>
                   <div style={{ display:"flex", flexWrap:"wrap", gap:6 }}>
                     {otherCats.map(c => (
                       <button key={c} onClick={() => setForm(p=>({...p,category:c}))}
