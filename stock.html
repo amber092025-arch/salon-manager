@@ -176,7 +176,7 @@ const css = {
   label: { fontSize:12, color:C.sub, fontWeight:700, marginBottom:6 },
 };
 
-const STOCK_VERSION = "v2026.12.09-e"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
+const STOCK_VERSION = "v2026.12.11-a"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
 
 // ── 棚卸・発注リスト用ヘルパー (v2026.12.07-a) ──
 const stNorm = s => (s || "").normalize("NFKC");
@@ -218,7 +218,7 @@ function App() {
   const [stResult, setStResult] = useState("");
 
 
-  const emptyForm = { name:"", code:"", category:"", subCategory:"", price:"", cost:"", stock:"", minStock:"3", isPublic:false };
+  const emptyForm = { name:"", code:"", category:"", subCategory:"", price:"", cost:"", stock:"", minStock:"3", isPublic:false, opened:"0" };
   const [modal, setModal] = useState(null); // { mode:"add"|"edit", id? }
   const [selectMode, setSelectMode] = useState(false);
   const [openCats, setOpenCats] = useState({});
@@ -340,7 +340,7 @@ function App() {
     else await fetch(SUPABASE_URL + "/rest/v1/settings", { method:"POST", headers:HDRS, body: JSON.stringify({ key, value: JSON.stringify(obj) }) });
   };
   useEffect(() => {
-    if (!authed || view !== "stocktake" || stLoaded) return;
+    if (!authed || stLoaded) return;
     (async () => {
       const lat = await stFetchSetting("stocktakeLatest");
       const log = await stFetchSetting("stocktakeLog");
@@ -740,7 +740,7 @@ function App() {
 
   // ── 追加・編集・削除・在庫増減 ──
   const openAdd = () => { setForm(emptyForm); setModal({ mode:"add" }); };
-  const openEdit = (p) => { setForm({ name:p.name, code:p.productCode||"", category:p.category||"", subCategory:p.subCategory||"", price:String(p.price||0), cost:String(p.cost||0), stock:String(p.stock||0), minStock:String(p.minStock||3), isPublic:p.isPublic||false }); setModal({ mode:"edit", id:p.id }); };
+  const openEdit = (p) => { setForm({ name:p.name, code:p.productCode||"", category:p.category||"", subCategory:p.subCategory||"", price:String(p.price||0), cost:String(p.cost||0), stock:String(p.stock||0), minStock:String(p.minStock||3), isPublic:p.isPublic||false, opened:String((stLatest[p.id]&&stLatest[p.id].o)||0) }); setModal({ mode:"edit", id:p.id }); };
 
   const saveProduct = async () => {
     if (!form.name.trim()) return notify("商品名を入力してください","error");
@@ -770,6 +770,18 @@ function App() {
         const res = await fetch(SUPABASE_URL + "/rest/v1/products?id=eq." + modal.id, { method:"PATCH", headers:HDRS, body: JSON.stringify(body) });
         if (!res.ok) throw new Error(await res.text());
         setProducts(p => p.map(x => x.id===modal.id ? { ...x, name:body.name, productCode:body.product_code||"", category:body.category, subCategory:body.sub_category||"", price:body.price, cost:body.cost, stock:body.stock, minStock:body.min_stock } : x));
+        // 使いかけ(o)は products ではなく settings.stocktakeLatest に保存する（u・s・at は棚卸しの記録なので保持）
+        const newO = parseInt(form.opened)||0;
+        const curO = (stLatest[modal.id]&&stLatest[modal.id].o)||0;
+        if (newO !== curO) {
+          try {
+            const lat = (await stFetchSetting("stocktakeLatest")) || {};
+            const prev = lat[modal.id] || {};
+            lat[modal.id] = { u:(prev.u!==undefined?prev.u:body.stock), o:newO, s:(prev.s!==undefined?prev.s:(prev.u!==undefined?prev.u:body.stock)), at: prev.at || new Date().toISOString() };
+            await stSaveSetting("stocktakeLatest", lat);
+            setStLatest(lat);
+          } catch(e) {}
+        }
         notify("更新しました ✓");
       }
       setModal(null);
@@ -1390,7 +1402,7 @@ function App() {
                         )}
                         <div style={{ minWidth:0, flex:1 }}>
                           <div style={{ fontWeight:700, fontSize:14 }}>{p.name}</div>
-                          <div style={{ fontSize:11, color:C.sub, marginTop:1 }}>{view!=="gyomu"?`売価${yen(p.price)}・`:""}原価{yen(p.cost)}・最小{p.minStock}個{p.subCategory?"・"+p.subCategory:""}</div>
+                          <div style={{ fontSize:11, color:C.sub, marginTop:1 }}>{view!=="gyomu"?`売価${yen(p.price)}・`:""}原価{yen(p.cost)}・最小{p.minStock}個{p.subCategory?"・"+p.subCategory:""}{(stLatest[p.id]&&stLatest[p.id].o&&!shopCats.includes(p.category||""))?"・使いかけ"+stLatest[p.id].o+"本":""}</div>
                         </div>
                         {!selectMode && (
                           <div style={{ display:"flex", alignItems:"center", gap:8, flexShrink:0 }}>
@@ -1556,6 +1568,19 @@ function App() {
                 </div>
               ))}
             </div>
+            {modal.mode==="edit" && !(form.category && shopCats.includes(form.category)) && (
+              <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12 }}>
+                <div>
+                  <div style={css.label}>使いかけ（開封済み）</div>
+                  <div style={{ fontSize:11, color:C.sub }}>棚卸しで数えた本数です。使い切ったら0に直してください</div>
+                </div>
+                <div style={{ display:"flex", alignItems:"center", gap:6, flexShrink:0 }}>
+                  <button onClick={() => setForm(p=>({...p, opened:String(Math.max(0,(parseInt(p.opened)||0)-1))}))} style={stBtn}>−</button>
+                  <b style={{ minWidth:22, textAlign:"center" }}>{parseInt(form.opened)||0}</b>
+                  <button onClick={() => setForm(p=>({...p, opened:String((parseInt(p.opened)||0)+1)}))} style={stBtn}>＋</button>
+                </div>
+              </div>
+            )}
             <button onClick={saveProduct} disabled={saving}
               style={{ width:"100%", marginTop:4, padding:14, borderRadius:12, border:"none", background:saving?C.sub:C.accent, color:"#fff", fontWeight:800, fontSize:15, cursor:"pointer" }}>
               {saving ? "保存中..." : (modal.mode==="add" ? "追加する" : "更新する")}
