@@ -176,7 +176,7 @@ const css = {
   label: { fontSize:12, color:C.sub, fontWeight:700, marginBottom:6 },
 };
 
-const STOCK_VERSION = "v2026.12.11-a"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
+const STOCK_VERSION = "v2026.12.12-a"; // このファイルのバージョン(ヘッダーに表示、アップロード反映確認用)
 
 // ── 棚卸・発注リスト用ヘルパー (v2026.12.07-a) ──
 const stNorm = s => (s || "").normalize("NFKC");
@@ -213,6 +213,7 @@ function App() {
   const [stOpen, setStOpen] = useState(""); // 開いているセクションキー
   const [stEdits, setStEdits] = useState({}); // {productId: {u, o, stockAtEdit}} 入力中(下書き)
   const [stConfirm, setStConfirm] = useState(null); // 確認表示中のセクションキー
+  const [stDelTarget, setStDelTarget] = useState(null); // 棚卸し画面の削除確認対象
   const [stBusy, setStBusy] = useState(false);
   const [stRowState, setStRowState] = useState({}); // {productId: {stage, base}} 失敗時の再実行用
   const [stResult, setStResult] = useState("");
@@ -801,6 +802,28 @@ function App() {
     setSaving(false);
   };
 
+  // 棚卸し画面からの削除(確認モーダル経由)。棚卸し記録・下書きも一緒に消す
+  const stDeleteProduct = async () => {
+    const p = stDelTarget;
+    if (!p) return;
+    setSaving(true);
+    try {
+      const res = await fetch(SUPABASE_URL + "/rest/v1/products?id=eq." + p.id, { method:"DELETE", headers:HDRS });
+      if (!res.ok) throw new Error();
+      setProducts(prev => prev.filter(x => x.id !== p.id));
+      setStEdits(prev => { const n = { ...prev }; delete n[p.id]; return n; });
+      if (stLatest[p.id]) {
+        const lat = { ...stLatest };
+        delete lat[p.id];
+        try { await stSaveSetting("stocktakeLatest", lat); } catch(e) {}
+        setStLatest(lat);
+      }
+      setStDelTarget(null);
+      notify("削除しました");
+    } catch(e) { notify("削除に失敗しました","error"); }
+    setSaving(false);
+  };
+
   const logStockMovement = async (p, delta) => {
     if (!delta) return;
     try {
@@ -1277,6 +1300,10 @@ function App() {
                                   )}
                                   <button onClick={() => stSetEdit(p, { u: Math.max(0, p.stock || 0), o: 0 })} style={{ marginLeft:"auto", padding:"5px 9px", borderRadius:8, border:"1px solid "+C.border, background:C.bg, fontSize:11.5, fontWeight:700, cursor:"pointer", color:C.text }}>同数にする</button>
                                 </div>
+                                <div style={{ display:"flex", gap:6, marginTop:6, justifyContent:"flex-end" }}>
+                                  <button onClick={() => openEdit(p)} style={{ padding:"5px 12px", borderRadius:8, border:"1px solid "+C.border, background:C.bg, fontSize:11.5, fontWeight:700, cursor:"pointer", color:C.text }}>編集</button>
+                                  <button onClick={() => setStDelTarget(p)} style={{ padding:"5px 12px", borderRadius:8, border:"1px solid "+C.red, background:C.bg, fontSize:11.5, fontWeight:700, cursor:"pointer", color:C.red }}>削除</button>
+                                </div>
                               </div>
                             );
                           })}
@@ -1503,6 +1530,18 @@ function App() {
       })()}
 
       {/* 追加/編集モーダル */}
+      {stDelTarget && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,.45)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:300, padding:16 }} onClick={() => setStDelTarget(null)}>
+          <div style={{ background:"#fff", borderRadius:14, padding:18, maxWidth:340, width:"100%" }} onClick={e => e.stopPropagation()}>
+            <div style={{ fontWeight:800, fontSize:15, marginBottom:8 }}>本当に消しますか？</div>
+            <div style={{ fontSize:13, lineHeight:1.7, color:C.sub }}>「{stDelTarget.name}」を削除します。在庫データと棚卸しの記録からも消えて、元に戻せません。</div>
+            <div style={{ display:"flex", gap:8, marginTop:14 }}>
+              <button onClick={() => setStDelTarget(null)} style={{ flex:1, padding:"11px 0", borderRadius:9, border:"1px solid "+C.border, background:"#fff", fontWeight:700, fontSize:13.5, cursor:"pointer", color:C.text }}>キャンセル</button>
+              <button disabled={saving} onClick={stDeleteProduct} style={{ flex:1, padding:"11px 0", borderRadius:9, border:"none", background:C.red, color:"#fff", fontWeight:800, fontSize:13.5, cursor:"pointer" }}>{saving ? "削除中..." : "消す"}</button>
+            </div>
+          </div>
+        </div>
+      )}
       {modal && (
         <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.5)", zIndex:900, display:"flex", alignItems:"center", justifyContent:"center", padding:"20px 16px" }}
           onClick={e => { if (e.target === e.currentTarget) setModal(null); }}>
